@@ -2380,9 +2380,9 @@ class TestThreadAnchoring:
 
     @pytest.mark.asyncio
     async def test_send_anchors_to_root_not_trigger(self):
-        """End-to-end through send(): argv must carry the thread root."""
+        """End-to-end through send(): argv must carry the thread root (group chats; DMs post flat)."""
         adapter = _make_adapter()
-        adapter._channel_state[CHANNEL] = {"chat_type": "dm", "last_ts": 0, "seen": {}}
+        adapter._channel_state[CHANNEL] = {"chat_type": "group", "last_ts": 0, "seen": {}}
         adapter._record_thread_root("m3", self._event(
             "m3", ["e", "root1", "", "root"], ["e", "m2", "", "reply"]))
         cli = _ScriptedCli()
