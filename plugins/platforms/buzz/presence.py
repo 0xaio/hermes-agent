@@ -31,7 +31,7 @@ def _nostr_auth():
         from pathlib import Path
 
         path = Path(__file__).with_name("nostr_auth.py")
-        spec = importlib.util.spec_from_file_location(f"plugin_adapter_buzz_nostr_auth", path)
+        spec = importlib.util.spec_from_file_location("plugin_adapter_buzz_nostr_auth", path)
         assert spec is not None and spec.loader is not None
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
