@@ -786,7 +786,7 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
         """Pubkey -> channel role from ``channels members``; ``None`` when the read failed."""
         if (cached := _ttl_get(self._member_role_cache, str(chat_id), _MEMBER_CACHE_TTL)) is not None:
             return dict(cached)
-        code, out, err = await self._run_cli(["channels", "members", "--channel", str(chat_id)])
+        code, out, _err = await self._run_cli(["channels", "members", "--channel", str(chat_id)])
         if code != 0:
             return None
         try:
@@ -960,8 +960,8 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
         try:
             event = _presence.typing_event(self._private_key, chat_id)
             await websocket.send(json.dumps(["EVENT", event], separators=(",", ":")))
-        except Exception:
-            logger.debug("Buzz: typing indicator failed for %s", str(chat_id)[:12])
+        except Exception:  # best-effort indicator: a dropped socket or signing error must never fail the turn
+            logger.debug("Buzz: typing indicator failed for %s", str(chat_id)[:12], exc_info=True)
 
     async def send_reaction(self, chat_id: str, message_id: str, emoji: str) -> bool:
         """Best-effort reaction via buzz-cli; failures are logged, never raised."""

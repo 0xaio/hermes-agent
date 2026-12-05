@@ -1345,7 +1345,7 @@ class GatewaySlashCommandsMixin(
         # the same chat, and only for the sender who requested it (never another user's approval).
         from gateway.approval_actor import answerable_request_ids
         from gateway.slash_access import policy_for_runner_source
-        from tools.approval import list_gateway_approval_authority
+        from approval.gate import list_gateway_approval_authority
         sender = str(event.sender_id() or "")
         admin_policy = policy_for_runner_source(self, event.source)
         for sibling in self._sibling_approval_session_keys(session_key):
