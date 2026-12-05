@@ -823,9 +823,10 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
         if not content:
             return SendResult(success=False, error="Empty message")
         # Anchor: metadata.thread_id, then metadata.reply_to_message_id (stream/progress sends), then reply_to.
+        # DMs post flat regardless of anchor (linear 1:1 conversation); _reply_args derives the classification.
         meta = metadata or {}
         args = ["messages", "send", "--channel", str(chat_id), "--content", "-"]
-        args += self._reply_args(meta.get("thread_id") or meta.get("reply_to_message_id") or reply_to)
+        args += self._reply_args(meta.get("thread_id") or meta.get("reply_to_message_id") or reply_to, chat_id)
         mention_pubkeys = await self._mention_pubkeys_for(chat_id, content)
         code, out, err = await self._run_message_send(args, content, mention_pubkeys)
         result = self._send_result(chat_id, code, out, err)
@@ -834,8 +835,16 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
             self._remember_event_meta(str(chat_id), result.message_id, self._self_pubkey, content)
         return result
 
-    def _reply_args(self, anchor: Optional[str]) -> list[str]:
-        """``--reply-to`` CLI args for *anchor*, honoring ``reply_to_mode``."""
+    def _reply_args(self, anchor: Optional[str], chat_id: Optional[str] = None) -> list[str]:
+        """``--reply-to`` CLI args for *anchor*, honoring ``reply_to_mode``.
+
+        DMs are linear 1:1 conversations: a positive ``chat_type == "dm"`` classification
+        posts flat at the channel top level so each answer does not nest its own sub-thread
+        under the user's message. Unseeded or unknown chats fail closed to the anchored
+        behavior; ``reply_in_thread: false`` still forces flat everywhere (orthogonal gate).
+        """
+        if chat_id is not None and (self._channel_state.get(str(chat_id)) or {}).get("chat_type") == "dm":
+            return []
         reply_target = self._resolve_reply_anchor(anchor)
         return ["--reply-to", str(reply_target)] if reply_target and self._reply_to_mode != "off" else []
 
@@ -924,7 +933,7 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
             # Never leak host filesystem paths into chat-visible errors.
             return SendResult(success=False, error="Media file not found")
         args = ["messages", "send", "--channel", str(chat_id), "--file", str(local), "--content", "-"]
-        args += self._reply_args((metadata or {}).get("thread_id") or reply_to)
+        args += self._reply_args((metadata or {}).get("thread_id") or reply_to, chat_id)
         code, out, err = await self._run_message_send(args, caption or "")
         return self._send_result(chat_id, code, out, err, redact_path=local)
 

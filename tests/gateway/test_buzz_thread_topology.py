@@ -11,6 +11,10 @@ Covers the composed behavior of PRs #77080 / #79578 / #80120 / #85613 /
    out-of-process cron sender.
 3. _PLATFORM_DEFAULTS coverage — buzz no longer inherits the verbose
    _GLOBAL_DEFAULTS (#95841).
+4. DM flat replies — a channel positively classified chat_type="dm" is a
+   linear 1:1 conversation and posts flat (no --reply-to) on every send
+   path; group and unclassified chats keep the anchored behavior (fail
+   closed).
 
 Uses the real adapter module (no gateway process) with synthetic NIP-10
 events shaped like live relay traffic.
@@ -305,6 +309,100 @@ class TestReplyThreadingConfig:
         assert result.get("success") is True
         assert "--reply-to" in captured["args"]
         assert captured["args"][captured["args"].index("--reply-to") + 1] == "evt-1"
+
+
+# ── 2b. DM chats post flat (no --reply-to) ────────────────────────────────
+
+
+class TestDmFlatReplies:
+    """A Buzz DM is a linear 1:1 conversation ("quasi-thread"): anchoring every
+    reply with --reply-to would nest each agent answer in its own sub-thread
+    under the user's message and fragment the chat. A channel positively
+    classified chat_type="dm" therefore posts flat at the channel top level on
+    every send path. Group channels keep the anchored behavior (threading under
+    the trigger keeps forum feeds clean), and chats with no state or an unknown
+    chat_type fail closed to the anchored behavior.
+    """
+
+    @staticmethod
+    def _seed(adapter, chat_type):
+        adapter._channel_state[CHANNEL] = {"chat_type": chat_type, "last_ts": 0, "seen": {}}
+
+    @pytest.mark.asyncio
+    async def test_dm_normal_reply_posts_flat(self):
+        adapter = _make_adapter()
+        self._seed(adapter, "dm")
+        cli = _CapturingCli()
+        adapter._run_cli = cli
+        await adapter.send(CHANNEL, "the answer", reply_to="evt-1")
+        args, _ = cli.calls[0]
+        assert args[args.index("--channel") + 1] == CHANNEL
+        assert "--reply-to" not in args
+
+    @pytest.mark.asyncio
+    async def test_dm_metadata_anchored_sends_post_flat(self):
+        """Stream/progress sends carry their reply anchors via metadata."""
+        adapter = _make_adapter()
+        self._seed(adapter, "dm")
+        cli = _CapturingCli()
+        adapter._run_cli = cli
+        await adapter.send(
+            CHANNEL, "progress update",
+            metadata={"thread_id": "evt-1", "reply_to_message_id": "evt-1"},
+        )
+        args, _ = cli.calls[0]
+        assert "--reply-to" not in args
+
+    @pytest.mark.asyncio
+    async def test_dm_image_send_posts_flat(self, tmp_path):
+        img = tmp_path / "shot.png"
+        img.write_bytes(b"\x89PNG fake")
+        adapter = _make_adapter()
+        self._seed(adapter, "dm")
+        cli = _CapturingCli()
+        adapter._run_cli = cli
+        await adapter.send_image(CHANNEL, str(img), caption="pic", reply_to="evt-1")
+        args, _ = cli.calls[0]
+        assert args[args.index("--file") + 1] == str(img)
+        assert "--reply-to" not in args
+
+    @pytest.mark.asyncio
+    async def test_group_chat_still_anchors_with_thread_root(self):
+        """Group channels are unchanged: the reply joins the existing thread root."""
+        adapter = _make_adapter()
+        self._seed(adapter, "group")
+        adapter._record_thread_root(
+            "trigger-evt", _nip10_reply_event("trigger-evt", root=ROOT_EVT, parent=MID_EVT)
+        )
+        cli = _CapturingCli()
+        adapter._run_cli = cli
+        await adapter.send(CHANNEL, "in-thread answer", reply_to="trigger-evt")
+        args, _ = cli.calls[0]
+        assert args[args.index("--reply-to") + 1] == ROOT_EVT
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("seed", [None, {"chat_type": "group"}, {"chat_type": "weird"}])
+    async def test_unclassified_chats_keep_anchored_behavior(self, seed):
+        """No state, or a chat_type that is not a positive "dm", fails closed to anchored sends."""
+        adapter = _make_adapter()
+        if seed is not None:
+            self._seed(adapter, seed["chat_type"])
+        cli = _CapturingCli()
+        adapter._run_cli = cli
+        await adapter.send(CHANNEL, "hi", reply_to="evt-1")
+        args, _ = cli.calls[0]
+        assert args[args.index("--reply-to") + 1] == "evt-1"
+
+    @pytest.mark.asyncio
+    async def test_dm_with_reply_in_thread_off_still_flat(self):
+        """The global off gate stays orthogonal: flat for the DM rule AND the config."""
+        adapter = _make_adapter(extra={"reply_in_thread": False})
+        self._seed(adapter, "dm")
+        cli = _CapturingCli()
+        adapter._run_cli = cli
+        await adapter.send(CHANNEL, "hi", reply_to="evt-1")
+        args, _ = cli.calls[0]
+        assert "--reply-to" not in args
 
 
 # ── 3. Progress routing honors the opt-out ───────────────────────────────
