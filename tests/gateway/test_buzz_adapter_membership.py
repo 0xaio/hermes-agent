@@ -1,0 +1,212 @@
+"""Buzz DM classification via the membership fallback (issue #68871).
+
+A 1:1 conversation the user renamed (custom name/topic) misses every
+existing DM path: `dms list` may return [], the name is not "DM", and the
+p-tag latch also requires name=="DM". It then fails closed as "group"
+forever — per-message session forking plus mention gating in what is
+functionally a DM. Membership is authoritative: exactly {self, one
+non-bot} is a 1:1 by construction, however the conversation is named.
+"""
+
+import json
+from unittest.mock import AsyncMock
+
+import pytest
+
+from tests.gateway.test_buzz_adapter import (
+    DM_CHANNEL,
+    OTHER_PUBKEY,
+    SELF_PUBKEY,
+    _make_adapter,
+    _ScriptedCli,
+    _tagged_event,
+    hex_to_npub,
+)
+
+RENAMED_CHANNEL = "c4b1526d-c556-473e-8333-8eb692db8cbd"
+
+
+def _member(pubkey, role="member"):
+    return {"pubkey": pubkey, "role": role}
+
+
+class TestDmClassificationByMembership:
+
+    @pytest.fixture
+    def adapter(self):
+        a = _make_adapter()
+        a._dispatched = []
+
+        async def capture(**kwargs):
+            a._dispatched.append(kwargs)
+
+        a._dispatch_message = capture
+        a._message_handler = AsyncMock()
+        # The production shape: a renamed 2-person conversation — name is NOT "DM".
+        a._channel_meta = {
+            RENAMED_CHANNEL: {
+                "channel_id": RENAMED_CHANNEL,
+                "name": "chip-and-roxy",
+                "description": "renamed 1:1",
+            }
+        }
+        a._channel_names = {RENAMED_CHANNEL: "chip-and-roxy"}
+        # Leaked in via channels list as group — the bug under test.
+        a._channel_state[RENAMED_CHANNEL] = {"chat_type": "group", "last_ts": 0, "seen": {}}
+        return a
+
+    @staticmethod
+    def _member_calls(cli):
+        return [c for c in cli.calls if c[0][:2] == ["channels", "members"]]
+
+    def _discover(self, adapter, cli):
+        cli.script("dms", "list", [])
+        cli.script("channels", "list", [adapter._channel_meta[RENAMED_CHANNEL]])
+        adapter._run_cli = cli
+        return cli
+
+    @pytest.mark.asyncio
+    async def test_two_member_membership_promotes_renamed_channel(self, adapter):
+        """members = [self, human] -> chat_type becomes "dm"; own role is irrelevant."""
+        cli = _ScriptedCli()
+        self._discover(adapter, cli)
+        cli.script("channels", "members", [_member(SELF_PUBKEY, "bot"), _member(OTHER_PUBKEY)])
+
+        await adapter._discover_dms(seed=False)
+
+        assert adapter._channel_state[RENAMED_CHANNEL]["chat_type"] == "dm"
+
+    @pytest.mark.asyncio
+    async def test_promoted_chat_type_is_persisted(self, adapter, tmp_path, monkeypatch):
+        """The flip lands in the cursor file exactly like the p-tag latch, so restarts keep it."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        cli = _ScriptedCli()
+        self._discover(adapter, cli)
+        cli.script("channels", "members", [_member(SELF_PUBKEY), _member(OTHER_PUBKEY)])
+
+        await adapter._discover_dms(seed=False)
+        adapter._save_cursors()
+
+        saved = json.loads((tmp_path / "buzz" / "channel-cursors.json").read_text(encoding="utf-8"))
+        assert saved["channels"][RENAMED_CHANNEL]["chat_type"] == "dm"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "members",
+        [
+            [_member(SELF_PUBKEY), _member(OTHER_PUBKEY), _member("d" * 64)],
+            [_member(SELF_PUBKEY, "member"), _member(OTHER_PUBKEY, "bot")],
+            [_member(SELF_PUBKEY), _member(OTHER_PUBKEY, "bot"), _member("d" * 64)],
+            [_member(OTHER_PUBKEY), _member("d" * 64)],
+            [_member(SELF_PUBKEY)],
+            [],
+        ],
+        ids=[
+            "three-members", "other-is-bot", "bot-and-third",
+            "self-absent", "self-only", "empty",
+        ],
+    )
+    async def test_non_solo_shapes_fail_closed_as_group(self, adapter, members):
+        """Any shape other than exactly {self, one non-bot} stays "group"."""
+        cli = _ScriptedCli()
+        self._discover(adapter, cli)
+        cli.script("channels", "members", members)
+
+        await adapter._discover_dms(seed=False)
+
+        assert adapter._channel_state[RENAMED_CHANNEL]["chat_type"] == "group"
+
+    @pytest.mark.asyncio
+    async def test_missing_role_defaults_to_member_and_promotes(self, adapter):
+        """Rows without a role field behave like the CLI default (member), not bot."""
+        cli = _ScriptedCli()
+        self._discover(adapter, cli)
+        cli.script("channels", "members", [{"pubkey": SELF_PUBKEY}, {"pubkey": OTHER_PUBKEY}])
+
+        await adapter._discover_dms(seed=False)
+
+        assert adapter._channel_state[RENAMED_CHANNEL]["chat_type"] == "dm"
+
+    @pytest.mark.asyncio
+    async def test_npub_member_rows_normalize_to_hex(self, adapter):
+        cli = _ScriptedCli()
+        self._discover(adapter, cli)
+        cli.script("channels", "members", [
+            _member(SELF_PUBKEY),
+            _member(hex_to_npub(OTHER_PUBKEY)),
+        ])
+
+        await adapter._discover_dms(seed=False)
+
+        assert adapter._channel_state[RENAMED_CHANNEL]["chat_type"] == "dm"
+
+    @pytest.mark.asyncio
+    async def test_failed_membership_query_fails_closed_and_never_requeries(self, adapter):
+        """CLI error -> stays "group", no crash, and the verdict is cached: no re-query next sweep."""
+        cli = _ScriptedCli()
+        self._discover(adapter, cli)
+        cli.script("channels", "members", "", code=1, stderr="relay error")
+
+        await adapter._discover_dms(seed=False)
+        assert adapter._channel_state[RENAMED_CHANNEL]["chat_type"] == "group"
+        assert len(self._member_calls(cli)) == 1
+
+        # Next discovery sweep: cached verdict, no re-query.
+        await adapter._discover_dms(seed=False)
+        assert adapter._channel_state[RENAMED_CHANNEL]["chat_type"] == "group"
+        assert len(self._member_calls(cli)) == 1
+
+    @pytest.mark.asyncio
+    async def test_promotion_never_requeries_on_later_sweeps(self, adapter):
+        cli = _ScriptedCli()
+        self._discover(adapter, cli)
+        cli.script("channels", "members", [_member(SELF_PUBKEY), _member(OTHER_PUBKEY)])
+
+        await adapter._discover_dms(seed=False)
+        await adapter._discover_dms(seed=False)
+
+        assert adapter._channel_state[RENAMED_CHANNEL]["chat_type"] == "dm"
+        assert len(self._member_calls(cli)) == 1
+
+    @pytest.mark.asyncio
+    async def test_restored_dm_channel_never_requeries(self, adapter):
+        """A dm restored from the cursor file sticks — no membership re-query (no flip-flop)."""
+        adapter._channel_state[RENAMED_CHANNEL]["chat_type"] = "dm"
+        cli = _ScriptedCli()
+        self._discover(adapter, cli)
+
+        await adapter._discover_dms(seed=False)
+
+        assert adapter._channel_state[RENAMED_CHANNEL]["chat_type"] == "dm"
+        assert self._member_calls(cli) == []
+
+    @pytest.mark.asyncio
+    async def test_name_dm_fast_path_does_not_spend_a_membership_query(self):
+        """No regression: the name=="DM" fast path still promotes without a membership query."""
+        a = _make_adapter()
+        cli = _ScriptedCli()
+        cli.script("dms", "list", [])
+        cli.script("channels", "list", [
+            {"channel_id": DM_CHANNEL, "name": "DM", "description": ""},
+        ])
+        a._run_cli = cli
+
+        await a._discover_dms(seed=False)
+
+        assert a._channel_state[DM_CHANNEL]["chat_type"] == "dm"
+        assert self._member_calls(cli) == []
+
+    @pytest.mark.asyncio
+    async def test_renamed_solo_chat_dispatches_unmentioned_after_classification(self, adapter):
+        """The production symptom: unmentioned top-level messages in a renamed 1:1 must
+        dispatch (no mention gate, no per-message session forking) once classified."""
+        cli = _ScriptedCli()
+        self._discover(adapter, cli)
+        cli.script("channels", "members", [_member(SELF_PUBKEY), _member(OTHER_PUBKEY)])
+        cli.script("messages", "get", [_tagged_event("e1", RENAMED_CHANNEL, content="just chatting")])
+
+        await adapter._discover_dms(seed=False)
+        await adapter._poll_channel(RENAMED_CHANNEL)
+
+        assert [d["message_id"] for d in adapter._dispatched] == ["e1"]
+        assert adapter._dispatched[0]["chat_type"] == "dm"
