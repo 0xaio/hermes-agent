@@ -573,6 +573,8 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
         self._channel_meta: dict[str, dict] = {}
         self._user_names: dict[str, str] = {}
         self._member_cache: dict[str, tuple[float, list[str]]] = {}  # (monotonic, pubkeys)
+        # channel_id -> one-shot DM membership verdict; both outcomes cached so discovery never re-queries (#68871).
+        self._membership_dm_cache: dict[str, bool] = {}
         self._profile_name_cache: dict[str, tuple[float, str]] = {}
         # inbound event_id -> thread root (None when top-level), so send() joins the user's thread instead of nesting.
         self._thread_roots: OrderedDict[str, Optional[str]] = OrderedDict()
@@ -712,6 +714,7 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
         await cancel_task(self._poll_task)
         self._poll_task = None
         self._channel_state = {}
+        self._membership_dm_cache = {}
         self._poll_count = 0
 
     # ── Sending ───────────────────────────────────────────────────────────
@@ -1280,8 +1283,9 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
 
     async def _discover_dms(self, *, seed: bool) -> None:
         """Watch DMs: startup ones are seeded, mid-run ones dispatch from their start. ``dms list`` is best-effort
-        (some relays return ``[]``); the fallback shape is a ``channels list`` entry named "DM" with empty
-        description. Named rooms and missing metadata fail closed as groups.
+        (some relays return ``[]``); the fallback shapes are a ``channels list`` entry named "DM" with empty
+        description, then a membership check (self + one non-bot member is a 1:1 by construction, however the
+        conversation is named). Anything else fails closed as a group.
 
         ``dms list`` is only a best-effort source: on some hosted relays it returns ``[]`` even when DM
         conversations exist (#68871).
@@ -1317,6 +1321,10 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
                 # always seeded from its newest events — only messages sent after adoption dispatch.
                 await self._seed_channel(ch_id, chat_type="group")
                 logger.info("Buzz: adopted newly joined channel %s (%s)", ch_id, self._channel_names.get(ch_id, ch_id))
+        # Membership fallback: channels still failing closed as "group" get one DM check — a 1:1 the user
+        # renamed misses the name=="DM" fast path above and would otherwise stay "group" forever.
+        for channel_id, state in self._channel_state.items():
+            await self._maybe_classify_by_membership(channel_id, state)
 
     async def _adopt_conversation(self, channel_id: str, seed: bool) -> None:
         """Start watching a DM conversation: seed at startup, else restore or start fresh."""
@@ -1550,6 +1558,48 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
         state["chat_type"] = "dm"
         self._channel_names.setdefault(channel_id, "DM")
         logger.info("Buzz: conversation %s reclassified as DM (message p-tagged to self)", channel_id)
+
+    async def _maybe_classify_by_membership(self, channel_id: str, state: dict) -> None:
+        """Membership fallback for renamed 1:1 conversations (#68871).
+
+        The name=="DM" fast path and the p-tag latch both miss a 1:1 the user renamed, and it then fails
+        closed as "group" forever: per-message session forking plus mention gating in what is functionally
+        a DM. A channel whose membership is exactly {self, one other} with the other not holding the bot
+        role is a 1:1 by construction, however the conversation is named — promote it to "dm", persisted
+        with the cursor exactly like the message latch so restarts don't flip-flop.
+
+        One ``channels members`` query per channel per adapter lifetime: both outcomes are cached, so a
+        failed or empty query never re-runs on the next poll cycle. Any other shape (more members, self
+        absent, the other a bot, malformed rows) stays "group" (fail closed, current behavior).
+        """
+        if state["chat_type"] != "group":
+            return
+        cache = self._membership_dm_cache
+        if channel_id in cache:
+            if cache[channel_id]:
+                self._promote_to_dm(channel_id, state)
+            return
+        is_dm = False
+        if self._self_pubkey:
+            members: dict[str, str] = {}  # pubkey -> role
+            for row in await self._cli_json(["channels", "members", "--channel", str(channel_id)], []):
+                if not isinstance(row, dict):
+                    continue
+                pk = _normalize_user_ref(str(row.get("pubkey") or ""))
+                if pk and pk not in members:
+                    members[pk] = str(row.get("role") or "member").strip().lower()
+            if len(members) == 2 and self._self_pubkey in members:
+                other_role = next(role for pk, role in members.items() if pk != self._self_pubkey)
+                is_dm = other_role != "bot"
+        cache[channel_id] = is_dm
+        if is_dm:
+            self._promote_to_dm(channel_id, state)
+
+    def _promote_to_dm(self, channel_id: str, state: dict) -> None:
+        """Latch a group conversation to "dm"; it sticks (the cursor persists chat_type)."""
+        state["chat_type"] = "dm"
+        self._channel_names.setdefault(channel_id, "DM")
+        logger.info("Buzz: conversation %s reclassified as DM (membership is self + one non-bot member)", channel_id)
 
     def _is_mentioned(self, content: str) -> bool:
         """True when text explicitly addresses this agent (npub, hex, or @name)."""
