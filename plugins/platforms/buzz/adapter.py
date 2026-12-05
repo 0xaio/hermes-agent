@@ -1483,8 +1483,10 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
                 logger.info("Buzz: adopted newly joined channel %s (%s)", ch_id, self._channel_names.get(ch_id, ch_id))
         # Membership fallback: channels still failing closed as "group" get one DM check — a 1:1 the user
         # renamed misses the name=="DM" fast path above and would otherwise stay "group" forever.
-        for channel_id, state in self._channel_state.items():
-            await self._maybe_classify_by_membership(channel_id, state)
+        # Snapshot: the websocket read loop can drop a rejected channel while a membership query awaits.
+        for channel_id, state in list(self._channel_state.items()):
+            if self._channel_state.get(channel_id) is state:
+                await self._maybe_classify_by_membership(channel_id, state)
 
     async def _adopt_conversation(self, channel_id: str, seed: bool) -> None:
         """Start watching a DM conversation: seed at startup, else restore or start fresh."""

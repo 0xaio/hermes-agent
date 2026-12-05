@@ -210,3 +210,31 @@ class TestDmClassificationByMembership:
 
         assert [d["message_id"] for d in adapter._dispatched] == ["e1"]
         assert adapter._dispatched[0]["chat_type"] == "dm"
+
+
+@pytest.mark.asyncio
+async def test_channel_dropped_mid_membership_check_does_not_abort_discovery():
+    """The websocket read loop runs beside discovery and drops a relay-rejected channel from
+    ``_channel_state`` (CLOSED). That can land while discovery awaits a membership query, and
+    must not raise out of discovery or skip classifying the channels still watched."""
+    adapter = _make_adapter()
+    rejected = "0f0f0f0f-0000-4000-8000-000000000000"
+    meta = {"channel_id": RENAMED_CHANNEL, "name": "chip-and-roxy", "description": "renamed 1:1"}
+    adapter._channel_meta = {RENAMED_CHANNEL: meta}
+    adapter._channel_state[RENAMED_CHANNEL] = {"chat_type": "group", "last_ts": 0, "seen": {}}
+    adapter._channel_state[rejected] = {"chat_type": "group", "last_ts": 0, "seen": {}}
+    cli = _ScriptedCli()
+    cli.script("dms", "list", [])
+    cli.script("channels", "list", [meta])
+    cli.script("channels", "members", [_member(SELF_PUBKEY), _member(OTHER_PUBKEY)])
+
+    async def run_cli(args, *, input_text=None):
+        if args[:2] == ["channels", "members"]:
+            adapter._channel_state.pop(rejected, None)  # the concurrent CLOSED handler
+        return await cli(args, input_text=input_text)
+
+    adapter._run_cli = run_cli
+    await adapter._discover_dms(seed=False)
+
+    assert adapter._channel_state[RENAMED_CHANNEL]["chat_type"] == "dm"
+    assert rejected not in adapter._channel_state
