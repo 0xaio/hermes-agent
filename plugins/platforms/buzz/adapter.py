@@ -104,8 +104,8 @@ _CLI_TIMEOUT = 30.0
 # Mention-resolution caches: member lists are hit on every publish containing "@"; names must not outlive a rename.
 _MEMBER_CACHE_TTL = 60.0
 _PROFILE_NAME_TTL = 300.0
-# Thread roots the agent has posted into, remembered for un-mentioned follow (LRU bound).
-_JOINED_THREADS_CAP = 256
+# Thread roots with a recorded active addressee (per-thread ownership, LRU bound).
+_THREAD_OWNERS_CAP = 256
 # Inbound attachments download only after the gates pass and must match their declared NIP-94 size + SHA-256.
 _MAX_INBOUND_ATTACHMENTS = 4
 _MAX_INBOUND_ATTACHMENT_BYTES = 20 * 1024 * 1024
@@ -524,6 +524,21 @@ def _p_tagged(event: dict, pubkey: str) -> bool:
         isinstance(tag, (list, tuple)) and len(tag) > 1 and tag[0] == "p" and str(tag[1]).lower() == pubkey for tag in tags)
 
 
+def _p_tag_pubkeys(event: dict) -> list[str]:
+    """Every ``p`` tag pubkey of *event* in tag order (lowercased, de-duplicated) — the explicit
+    addresses a message carries, in the order the sender wrote them."""
+    tags = event.get("tags")
+    if not isinstance(tags, list):
+        return []
+    pks: list[str] = []
+    for tag in tags:
+        if isinstance(tag, (list, tuple)) and len(tag) > 1 and str(tag[0]) == "p":
+            if pk := str(tag[1] or "").strip().lower():
+                if pk not in pks:
+                    pks.append(pk)
+    return pks
+
+
 # Cap stored parent content snippets (gateway reply injection also clips).
 _EVENT_META_CONTENT_CAP = 500
 _MEDIA_KIND_PRIORITY = (("image", MessageType.PHOTO), ("audio", MessageType.AUDIO), ("video", MessageType.VIDEO))
@@ -559,9 +574,10 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
         # Channel messages must @mention the agent unless disabled; DMs always dispatch.
         _rm_cfg = _setting_or("BUZZ_REQUIRE_MENTION", extra, "require_mention", True)
         self.require_mention = str(_rm_cfg).strip().lower() not in ("false", "0", "no", "off")
-        # Inside a thread the agent already posted into, follow-ups count as addressed without a
-        # fresh @mention (Slack's thread_require_mention=False default). Bot authors are exempt
-        # from auto-follow, so two agents sharing a thread cannot answer each other forever.
+        # Inside a thread this identity OWNS (the active addressee named by the thread's latest
+        # explicit address), un-mentioned follow-ups count as addressed without a fresh @mention
+        # (Slack's thread_require_mention=False default). Bot authors are exempt from ownership
+        # follow, so two agents sharing a thread cannot answer each other forever.
         _trm_cfg = _setting_or("BUZZ_THREAD_REQUIRE_MENTION", extra, "thread_require_mention", False)
         self.thread_require_mention = str(_trm_cfg).strip().lower() not in ("false", "0", "no", "off")
         self._reply_to_mode: str = _reply_to_mode(config, extra)
@@ -610,8 +626,15 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
         self._profile_name_cache: dict[str, tuple[float, str]] = {}
         # inbound event_id -> thread root (None when top-level), so send() joins the user's thread instead of nesting.
         self._thread_roots: OrderedDict[str, Optional[str]] = OrderedDict()
-        # thread roots the agent has posted into (send-side, LRU) — drives un-mentioned thread follow.
-        self._joined_threads: OrderedDict[str, None] = OrderedDict()
+        # Per-thread ACTIVE ADDRESSEE (owner), LRU-bounded and persisted with the cursors: thread root
+        # (or the event id of a top-level message that can root a thread) -> pubkey of the agent the
+        # thread's latest explicit address named (hex; this identity's own pubkey when it owns the
+        # thread). While X owns a thread, un-mentioned follow-ups there dispatch ONLY to X — an
+        # explicit address of another member hands the thread over. This replaces the old "any thread
+        # we ever posted into hears everything" follow, which made every previously-active agent answer
+        # messages meant for someone else (multi-agent cross-talk). Every adapter instance derives the
+        # same owner from the same event stream, so the local maps stay in agreement.
+        self._thread_owners: OrderedDict[str, str] = OrderedDict()
 
     @property
     def name(self) -> str:
@@ -904,6 +927,12 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
         if result.success:
             # Record event_meta so a thread reply to this send matches even if the echo never arrives.
             self._remember_event_meta(str(chat_id), result.message_id, self._self_pubkey, content)
+            # Publishing an explicit @mention makes that member the thread's active addressee: later
+            # un-mentioned follow-ups belong to them, not to us and not to any earlier owner.
+            if mention_pubkeys:
+                anchor = meta.get("thread_id") or meta.get("reply_to_message_id") or reply_to
+                thread_key = self._resolve_reply_anchor(anchor) or str(result.message_id or "")
+                self._note_thread_owner(str(thread_key), str(mention_pubkeys[-1]).lower())
         return result
 
     def _reply_args(self, anchor: Optional[str], chat_id: Optional[str] = None) -> list[str]:
@@ -919,19 +948,7 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
         reply_target = self._resolve_reply_anchor(anchor)
         if not reply_target or self._reply_to_mode == "off":
             return []
-        # Posting into a thread is joining it: un-mentioned follow-ups there are heard from now on.
-        self._note_joined_thread(str(reply_target))
         return ["--reply-to", str(reply_target)]
-
-    def _note_joined_thread(self, thread_root: str) -> None:
-        """Remember a thread root the agent posted into (bounded LRU; persisted with the cursors)."""
-        if not thread_root:
-            return
-        joined = self._joined_threads
-        joined[thread_root] = None
-        joined.move_to_end(thread_root)
-        while len(joined) > _JOINED_THREADS_CAP:
-            joined.popitem(last=False)
 
     def _send_result(self, chat_id: str, code: int, out: str, err: str, *, redact_path: Optional[Path] = None) -> SendResult:
         """``messages send`` result -> SendResult; marks the verified id seen (echo suppression belt-and-braces)."""
@@ -1431,7 +1448,8 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
             # "now" so a transiently unreadable channel never replays its history later.
             state["last_ts"] = int(time.time())
             return
-        for event in _parse_json_list(out):
+        events = _parse_json_list(out)
+        for event in events:
             if event_id := event.get("id"):
                 state["seen"][str(event_id)] = None
             state["last_ts"] = max(state["last_ts"], int(event.get("created_at") or 0))
@@ -1439,7 +1457,25 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
             # See #75826.
             self._remember_event(state, event)
             self._maybe_latch_dm(channel_id, state, event)
+        # Restart re-seed: re-learn per-thread ownership from history (chronological, so the thread's
+        # LATEST explicit address wins — same rule as live gating). History is never dispatched, but a
+        # thread's active addressee must survive a restart like the cursors do.
+        if state["chat_type"] != "dm":
+            for event in sorted(events, key=lambda e: int(e.get("created_at") or 0)):
+                await self._seed_thread_ownership(channel_id, event)
         self._trim_seen(state)
+
+    async def _seed_thread_ownership(self, channel_id: str, event: dict) -> None:
+        """Apply the live ownership rules to one seeded history event (startup re-seed only)."""
+        thread_id = self._extract_thread_root(event)
+        key = str(thread_id) if thread_id else str(event.get("id") or "")
+        if not key:
+            return
+        ordered = await self._addressed_order(channel_id, event)
+        if not ordered and self._is_addressed(event):
+            ordered = [self._self_pubkey]
+        if ordered:
+            self._note_thread_owner(key, ordered[-1])
 
     async def _discover_dms(self, *, seed: bool) -> None:
         """Watch DMs: startup ones are seeded, mid-run ones dispatch from their start. ``dms list`` is best-effort
@@ -1643,8 +1679,10 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
         self._record_thread_root(event_id, event)
         # See #75826.
         if pubkey == self._self_pubkey:
-            if thread_id:
-                self._note_joined_thread(str(thread_id))
+            # Our own echo: an explicit address we published (p-tags) makes that member the thread's
+            # active addressee for later un-mentioned follow-ups (send() records it too, belt-and-braces).
+            if thread_id and (others := [pk for pk in _p_tag_pubkeys(event) if pk != self._self_pubkey]):
+                self._note_thread_owner(str(thread_id), others[-1])
             return
         # Reclassify a leaked DM before gating so its first un-mentioned message both latches and dispatches.
         self._maybe_latch_dm(channel_id, state, event)
@@ -1652,21 +1690,38 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
         reply_parent_id = _event_reply_parent_id(event)
         reply_meta = self._lookup_event_meta(state, reply_parent_id) if reply_parent_id else None
         reply_to_is_own = bool(reply_meta is not None and reply_meta[0] == self._self_pubkey)
-        # A thread the agent already posted into behaves like an ongoing conversation: plain
-        # follow-ups count as addressed. Bot authors still need an explicit address (loop guard).
-        follows_thread = bool(
-            thread_id and not self.thread_require_mention and thread_id in self._joined_threads
-            and not await self._author_is_bot(channel_id, pubkey)
-        )
-        # Channels dispatch only when addressed (@mention or p-tag), replying to us (Signal/WhatsApp parity),
-        # or continuing a thread we already joined, unless require_mention is off. DMs always dispatch.
-        if not is_dm and self.require_mention and not self._is_addressed(event) and not reply_to_is_own and not follows_thread:
-            return
-        # Adapter-level allow-list (gateway also applies it centrally); empty = no filter.
+        addressed_self = self._is_addressed(event) or reply_to_is_own
+        # Adapter-level allow-list (gateway also applies it centrally); empty = no filter. Checked BEFORE
+        # ownership recording so a filtered-out author can never hand a thread over.
         if self._allowed_pubkeys and pubkey not in self._allowed_pubkeys:
             if pubkey in self._reaction_only_pubkeys and _p_tagged(event, self._self_pubkey) and self._is_mentioned(content):
                 await self.send_reaction(channel_id, event_id, "👀")
             logger.debug("Buzz: ignoring message from unauthorized pubkey %s…", pubkey[:8])
+            return
+        # ── Per-thread ACTIVE ADDRESSEE (owner) ──
+        # Key: the thread root for in-thread events, else the event id (a top-level message becomes the
+        # root when someone replies to it). Every identity derives the same owner from the same event
+        # stream, so the local maps stay in agreement without any cross-agent coordination.
+        owns_thread = False
+        if not is_dm:
+            thread_key = str(thread_id) if thread_id else event_id
+            ordered = await self._addressed_order(channel_id, event)
+            if not ordered and addressed_self:
+                ordered = [self._self_pubkey]  # a reply to our own message counts as addressed to us
+            if ordered:
+                # The most recently addressed member owns later un-mentioned follow-ups (handoff).
+                self._note_thread_owner(thread_key, ordered[-1])
+            # A thread this identity OWNS behaves like an ongoing conversation: plain follow-ups count as
+            # addressed. Bot authors still need an explicit address (loop guard), and
+            # thread_require_mention=True disables ownership follow (a fresh mention is always required).
+            owns_thread = bool(
+                thread_id and not self.thread_require_mention
+                and self._thread_owners.get(thread_key) == self._self_pubkey
+                and not await self._author_is_bot(channel_id, pubkey)
+            )
+        # Channels dispatch only when addressed (@mention or p-tag), replying to us (Signal/WhatsApp parity),
+        # or continuing a thread we own, unless require_mention is off. DMs always dispatch.
+        if not is_dm and self.require_mention and not addressed_self and not owns_thread:
             return
         # Strip a leading @mention (DMs often open with one too) so "@Chip /whoami" is recognized as a command.
         dispatch_text = self._strip_mention(content)
@@ -1788,6 +1843,61 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
         """True when a group event carries an explicit text or p-tag address."""
         content = event.get("content")
         return isinstance(content, str) and (self._is_mentioned(content) or self._p_tagged_to_self(event))
+
+    def _note_thread_owner(self, thread_key: str, owner_pubkey: str) -> None:
+        """Record *owner_pubkey* as the thread's active addressee for *thread_key* (bounded LRU;
+        persisted with the cursors so a restart doesn't lose ownership)."""
+        if not thread_key or not owner_pubkey:
+            return
+        owners = self._thread_owners
+        owners[thread_key] = owner_pubkey
+        owners.move_to_end(thread_key)
+        while len(owners) > _THREAD_OWNERS_CAP:
+            owners.popitem(last=False)
+
+    async def _addressed_order(self, channel_id: str, event: dict) -> list[str]:
+        """Pubkeys the event explicitly addresses, in sender order (self included; author excluded).
+
+        p-tag order when present (reliable). A text address of SELF resolves through the pure
+        ``_is_addressed`` check (owner = self; no member lookup — the hot path stays CLI-free).
+        Only a message addressing SOMEONE ELSE consults the (cached) member list, to find the
+        handoff target via ``@Name`` mentions ordered by content position, using the same
+        word-bounded, unambiguous-name rules as ``_mention_pubkeys_for``. Empty when the message
+        addresses nobody in particular."""
+        author = str(event.get("pubkey") or "").lower()
+        p_tags = [pk for pk in _p_tag_pubkeys(event) if pk != author]
+        if p_tags:
+            return p_tags
+        if self._self_pubkey and self._is_addressed(event):
+            return [self._self_pubkey]
+        content = event.get("content")
+        if not isinstance(content, str) or "@" not in content:
+            return []
+        by_name: dict[str, list[str]] = {}
+        candidates = [self._self_pubkey] + [
+            pk for pk in await self._channel_member_pubkeys(channel_id) if pk != self._self_pubkey
+        ]
+        for pk in candidates:
+            if not pk or pk == author:
+                continue
+            name = self._display_name if pk == self._self_pubkey else await self._profile_display_name(pk)
+            if name:
+                by_name.setdefault(name.lower(), []).append(pk)
+        lowered = content.lower()
+        hits: list[tuple[int, str]] = []
+        for key, pks in by_name.items():
+            if len(pks) != 1:
+                continue  # ambiguous name: presentation-only, addresses nobody (same rule as send-side)
+            pk = pks[0]
+            pattern = re.compile(r"(?<![\w@])@" + re.escape(key) + r"(?!\w)", re.IGNORECASE)
+            if (m := pattern.search(lowered)):
+                hits.append((m.start(), pk))
+        hits.sort()
+        ordered: list[str] = []
+        for _, pk in hits:
+            if pk not in ordered:
+                ordered.append(pk)
+        return ordered
 
     def _strip_mention(self, content: str) -> str:
         """Strip a LEADING @mention of this agent so ``is_command()`` sees "/whoami"; mid-sentence mentions stay."""

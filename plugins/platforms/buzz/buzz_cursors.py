@@ -9,13 +9,13 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 _SEEN_CAP = 500  # per-channel de-dupe set bound (events)
-_JOINED_THREADS_STATE_CAP = 256  # thread roots the agent posted into (send-side follow)
+_THREAD_OWNERS_STATE_CAP = 256  # per-thread active addressees (ownership map)
 _CURSOR_STATE_SUBDIR = "buzz"  # per-channel cursors survive a restart under HERMES_HOME
 _CURSOR_STATE_FILENAME = "channel-cursors.json"
 
 
 class BuzzCursorMixin:
-    _joined_threads: OrderedDict[str, None]  # owned by BuzzAdapter.__init__
+    _thread_owners: OrderedDict[str, str]  # owned by BuzzAdapter.__init__
 
     @staticmethod
     def _cursor_path() -> Path:
@@ -46,12 +46,17 @@ class BuzzCursorMixin:
             raw_seen = entry.get("seen")
             seen = [str(event_id) for event_id in raw_seen][-_SEEN_CAP:] if isinstance(raw_seen, list) else []
             self._restored_cursors[str(channel_id)] = {"chat_type": str(entry.get("chat_type") or ""), "last_ts": last_ts, "seen": seen}
-        raw_threads = data.get("joined_threads")
-        if isinstance(raw_threads, list):
-            self._joined_threads.clear()
-            for thread_root in raw_threads[-_JOINED_THREADS_STATE_CAP:]:
-                if root := str(thread_root or ""):
-                    self._joined_threads[root] = None
+        raw_owners = data.get("thread_owners")
+        if isinstance(raw_owners, (list, dict)):
+            # Persisted as [root, owner_pubkey] pairs (LRU order preserved); a plain dict is also accepted.
+            self._thread_owners.clear()
+            pairs = (
+                list(raw_owners.items()) if isinstance(raw_owners, dict)
+                else [pair for pair in raw_owners if isinstance(pair, (list, tuple)) and len(pair) >= 2]
+            )
+            for root, owner in pairs[-_THREAD_OWNERS_STATE_CAP:]:
+                if (root_s := str(root or "")) and (owner_s := str(owner or "").strip().lower()):
+                    self._thread_owners[root_s] = owner_s
 
     def _cursor_payload(self) -> dict:
         """Snapshot of every watched channel's cursor (taken on the loop: ``_channel_state`` is loop-owned)."""
@@ -63,7 +68,8 @@ class BuzzCursorMixin:
             for channel_id, state in self._channel_state.items()
         }
         return {"identity": self._self_pubkey, "relay": self.relay_url, "channels": channels,
-                "joined_threads": list(self._joined_threads)[-_JOINED_THREADS_STATE_CAP:]}
+                "thread_owners": [[root, owner] for root, owner in
+                                  list(self._thread_owners.items())[-_THREAD_OWNERS_STATE_CAP:]]}
 
     def _save_cursors(self) -> None:
         """Persist every watched channel's cursor.  Never raises."""
