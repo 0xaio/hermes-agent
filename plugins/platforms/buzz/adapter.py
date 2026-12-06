@@ -929,7 +929,8 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
             self._remember_event_meta(str(chat_id), result.message_id, self._self_pubkey, content)
             # Publishing an explicit @mention makes that member the thread's active addressee: later
             # un-mentioned follow-ups belong to them, not to us and not to any earlier owner.
-            if mention_pubkeys:
+            # DMs are linear 1:1 chats — ownership is never consulted there, so don't write dead entries.
+            if mention_pubkeys and (self._channel_state.get(str(chat_id)) or {}).get("chat_type") != "dm":
                 anchor = meta.get("thread_id") or meta.get("reply_to_message_id") or reply_to
                 thread_key = self._resolve_reply_anchor(anchor) or str(result.message_id or "")
                 self._note_thread_owner(str(thread_key), str(mention_pubkeys[-1]).lower())
@@ -1467,13 +1468,17 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
 
     async def _seed_thread_ownership(self, channel_id: str, event: dict) -> None:
         """Apply the live ownership rules to one seeded history event (startup re-seed only)."""
+        # Same allow-list guard as the live path (which checks BEFORE recording ownership): a
+        # filtered-out author's historical message can never hand a thread over. Own echoes are
+        # exempt — the live self-echo branch also runs before the allow-list check.
+        author = str(event.get("pubkey") or "").lower()
+        if self._allowed_pubkeys and author != self._self_pubkey and author not in self._allowed_pubkeys:
+            return
         thread_id = self._extract_thread_root(event)
         key = str(thread_id) if thread_id else str(event.get("id") or "")
         if not key:
             return
         ordered = await self._addressed_order(channel_id, event)
-        if not ordered and self._is_addressed(event):
-            ordered = [self._self_pubkey]
         if ordered:
             self._note_thread_owner(key, ordered[-1])
 
@@ -1705,9 +1710,12 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
         owns_thread = False
         if not is_dm:
             thread_key = str(thread_id) if thread_id else event_id
+            # Ownership comes ONLY from stream-derived address resolution: every instance derives the
+            # same owner from the same event. reply_to_is_own is instance-local (only the authoring
+            # instance can see it), so it stays dispatch-only and never feeds the map — recording it
+            # would desync the maps whenever an agent replies to a NON-owner's message, and both
+            # agents would then hear the next un-mentioned follow-up (review round 1, Major 2).
             ordered = await self._addressed_order(channel_id, event)
-            if not ordered and addressed_self:
-                ordered = [self._self_pubkey]  # a reply to our own message counts as addressed to us
             if ordered:
                 # The most recently addressed member owns later un-mentioned follow-ups (handoff).
                 self._note_thread_owner(thread_key, ordered[-1])
@@ -1858,32 +1866,49 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
     async def _addressed_order(self, channel_id: str, event: dict) -> list[str]:
         """Pubkeys the event explicitly addresses, in sender order (self included; author excluded).
 
-        p-tag order when present (reliable). A text address of SELF resolves through the pure
-        ``_is_addressed`` check (owner = self; no member lookup — the hot path stays CLI-free).
-        Only a message addressing SOMEONE ELSE consults the (cached) member list, to find the
-        handoff target via ``@Name`` mentions ordered by content position, using the same
-        word-bounded, unambiguous-name rules as ``_mention_pubkeys_for``. Empty when the message
-        addresses nobody in particular."""
+        p-tag order when present (reliable). Otherwise a purely STREAM-DERIVED text resolution that
+        every identity runs identically over the same event: ``@Name`` mentions (word-bounded,
+        unambiguous — same rules as ``_mention_pubkeys_for``) plus bare npub/hex identity tokens,
+        ordered by content position. NO instance-local signal (``_is_addressed``, reply-to-own) may
+        pick the owner here: if each instance short-circuited on its own identity, a text-only
+        multi-mention message would record a DIFFERENT owner per instance and un-mentioned
+        follow-ups would cross-talk to all of them. The ``[self]`` fallback covers the one address
+        shared resolution cannot see (an ambiguous self-name, presentation-only for everyone else);
+        it fires only when resolution found nobody, so follow-ups still reach exactly one agent.
+        Empty when the message addresses nobody in particular."""
         author = str(event.get("pubkey") or "").lower()
         p_tags = [pk for pk in _p_tag_pubkeys(event) if pk != author]
         if p_tags:
             return p_tags
-        if self._self_pubkey and self._is_addressed(event):
-            return [self._self_pubkey]
         content = event.get("content")
-        if not isinstance(content, str) or "@" not in content:
+        if not isinstance(content, str):
             return []
-        by_name: dict[str, list[str]] = {}
-        candidates = [self._self_pubkey] + [
-            pk for pk in await self._channel_member_pubkeys(channel_id) if pk != self._self_pubkey
-        ]
-        for pk in candidates:
-            if not pk or pk == author:
-                continue
-            name = self._display_name if pk == self._self_pubkey else await self._profile_display_name(pk)
-            if name:
-                by_name.setdefault(name.lower(), []).append(pk)
         lowered = content.lower()
+        # Hot path: no mention-shaped token at all -> nobody is addressable, no member lookup.
+        if "@" not in content and not _HEX64_RE.search(lowered) and "npub1" not in lowered:
+            return []
+        members = [
+            pk for pk in await self._channel_member_pubkeys(channel_id)
+            if pk and pk != author and pk != self._self_pubkey
+        ]
+        # Profile names fetched concurrently (TTL-cached; warm channels skip the CLI entirely).
+        fetched = await asyncio.gather(*(self._profile_display_name(pk) for pk in members))
+        names: dict[str, str] = dict(zip(members, fetched))
+        if self._self_pubkey and self._self_pubkey != author:
+            names[self._self_pubkey] = self._display_name
+        by_name: dict[str, list[str]] = {}
+        id_pats: list[tuple[re.Pattern, str]] = []
+        for pk in names:
+            # Bare npub/hex identities are unambiguous without '@' (same rule as _is_mentioned);
+            # they resolve even for members without a display name.
+            if _HEX64_RE.fullmatch(pk):
+                id_pats.append((re.compile(rf"(?<![0-9a-f]){re.escape(pk)}(?![0-9a-f])"), pk))
+                if npub := hex_to_npub(pk):
+                    id_pats.append((re.compile(rf"(?<![a-z0-9]){re.escape(npub.lower())}(?![a-z0-9])"), pk))
+        for pk, name in names.items():
+            if not name:
+                continue
+            by_name.setdefault(name.lower(), []).append(pk)
         hits: list[tuple[int, str]] = []
         for key, pks in by_name.items():
             if len(pks) != 1:
@@ -1892,11 +1917,21 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
             pattern = re.compile(r"(?<![\w@])@" + re.escape(key) + r"(?!\w)", re.IGNORECASE)
             if (m := pattern.search(lowered)):
                 hits.append((m.start(), pk))
+        for pattern, pk in id_pats:
+            if (m := pattern.search(lowered)):
+                hits.append((m.start(), pk))
         hits.sort()
         ordered: list[str] = []
         for _, pk in hits:
             if pk not in ordered:
                 ordered.append(pk)
+        if not ordered and self._is_addressed(event):
+            # The one address shared resolution cannot see: a name mention where OUR display name
+            # is unique (an ambiguous name is presentation-only for EVERYONE — the same rule the
+            # send side applies — so recording one here would be an instance-local ownership
+            # signal, exactly the divergence class this function exists to prevent).
+            if len(by_name.get((self._display_name or "").lower(), [])) == 1:
+                return [self._self_pubkey]
         return ordered
 
     def _strip_mention(self, content: str) -> str:

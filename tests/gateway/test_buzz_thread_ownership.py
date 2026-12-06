@@ -15,6 +15,10 @@ Covers the owner-spec acceptance criteria:
 6. DM path and reply-to-own-message behavior unchanged.
 7. Ownership survives a simulated restart (cursor persistence + history re-seed).
 
+Review round 1 regression tests pin CROSS-INSTANCE AGREEMENT (the PR's stated invariant): a
+text-only multi-mention records the same owner on every identity, bare npub/hex identities
+resolve everywhere, and reply-to-own — instance-local by nature — never feeds the map.
+
 Uses the real adapter module (no gateway process) with synthetic NIP-10 events shaped
 like live relay traffic, following tests/gateway/test_buzz_thread_topology.py.
 """
@@ -46,6 +50,7 @@ CHANNEL = "ccc2bc1a-7a82-5a8f-8c4e-57a070cbe7cd"
 CHIP = "9fd5c7ba6d3ef224da78f541e0fcb9c50f72cc63edb19aae76ac6a0474dfa860"  # agent X, "Chip"
 BUDDY = "b" * 64  # agent Y, "Buddy"
 HUMAN = "d" * 64  # a human user (role "member", never bot-guarded)
+AL = "c" * 64  # a third member that ALSO displays "Chip" (ambiguous-name test)
 ROOT_EVT = "a" * 64
 FOLLOW_EVT = "e" * 64
 HANDOFF_EVT = "f" * 64
@@ -203,6 +208,105 @@ class TestMultiAddress:
         assert buddy.handle_message.call_count == 2
         assert chip.handle_message.call_count == 1
 
+    @pytest.mark.asyncio
+    async def test_text_only_multi_mention_followup_goes_to_last_addressed_on_both_instances(self):
+        """Review round 1 Major 1: a text-only '@Chip and @Buddy' root must record the SAME owner
+        on every instance (content position, stream-derived — no per-instance self short-circuit),
+        so an un-mentioned follow-up dispatches to the last-addressed agent only, not to both."""
+        chip, buddy = _pair()
+        await _feed((chip, buddy), _top_level(ROOT_EVT, "@Chip and @Buddy weigh in", created_at=1000))
+        assert chip.handle_message.call_count == 1
+        assert buddy.handle_message.call_count == 1
+        assert chip._thread_owners[ROOT_EVT] == BUDDY  # content position: Buddy is mentioned last
+        assert buddy._thread_owners[ROOT_EVT] == BUDDY  # both maps agree
+        await _feed((chip, buddy), _in_thread(FOLLOW_EVT, "and now?", created_at=2000))
+        assert buddy.handle_message.call_count == 2  # the owner hears the follow-up
+        assert chip.handle_message.call_count == 1  # no cross-talk to the other mentioned agent
+
+
+# ── 3b. Bare identity tokens resolve identically everywhere ───────────────
+
+
+class TestIdentityTokenResolution:
+    """Bare npub/hex identities (no '@', no p-tag) are explicit addresses too — and must resolve
+    IDENTICALLY on every instance, or a handoff to one agent would leave the stale owner hearing
+    follow-ups as well (the cross-talk class this PR exists to stop)."""
+
+    @pytest.mark.asyncio
+    async def test_bare_npub_mention_establishes_same_owner_on_every_instance(self):
+        chip, buddy = _pair()
+        npub_chip = _buzz_mod.hex_to_npub(CHIP)
+        await _feed((chip, buddy), _top_level(ROOT_EVT, f"{npub_chip} status?", created_at=1000))
+        assert chip.handle_message.call_count == 1  # _is_mentioned matches the bare npub
+        assert buddy.handle_message.call_count == 0
+        assert chip._thread_owners[ROOT_EVT] == CHIP
+        assert buddy._thread_owners[ROOT_EVT] == CHIP  # stream-derived: buddy resolves the npub too
+        await _feed((chip, buddy), _in_thread(FOLLOW_EVT, "update?", created_at=2000))
+        assert chip.handle_message.call_count == 2
+        assert buddy.handle_message.call_count == 0
+
+    @pytest.mark.asyncio
+    async def test_bare_identity_handoff_overwrites_stale_owner_on_every_instance(self):
+        chip, buddy = _pair()
+        await _feed((chip, buddy), _top_level(ROOT_EVT, "hey", p_tags=(BUDDY,), created_at=1000))
+        assert chip._thread_owners[ROOT_EVT] == BUDDY
+        npub_chip = _buzz_mod.hex_to_npub(CHIP)
+        await _feed((chip, buddy), _in_thread(HANDOFF_EVT, f"over to you {npub_chip}", created_at=2000))
+        assert chip.handle_message.call_count == 1  # the newly addressed agent responds
+        assert buddy.handle_message.call_count == 1  # p-tag root only; does NOT answer the handoff
+        assert chip._thread_owners[ROOT_EVT] == CHIP
+        assert buddy._thread_owners[ROOT_EVT] == CHIP  # stale owner overwritten everywhere
+        await _feed((chip, buddy), _in_thread(FOLLOW_EVT, "and?", created_at=3000))
+        assert chip.handle_message.call_count == 2
+        assert buddy.handle_message.call_count == 1  # no cross-talk to the previous owner
+
+    @pytest.mark.asyncio
+    async def test_bare_hex_mention_of_nameless_member_resolves(self):
+        """Identity tokens resolve even for a member WITHOUT a display name (HUMAN has none in
+        the fake relay): ownership follows the stream, not the profile."""
+        chip, buddy = _pair()
+        # Chip-authored: his instance self-echo-returns; Buddy's instance resolves the raw hex.
+        await _feed((chip, buddy), _top_level(ROOT_EVT, f"{HUMAN} around?", pubkey=CHIP, created_at=1000))
+        assert buddy._thread_owners[ROOT_EVT] == HUMAN
+        assert not chip._thread_owners  # self-echo branch: no p-tags to others, records nothing
+        assert buddy.handle_message.call_count == 0  # owner is not an agent here: no dispatch
+
+
+# ── 3c. Ambiguous names address nobody ────────────────────────────────────
+
+
+class TestAmbiguousSelfName:
+    """Two members share the display name "Chip": '@Chip' is presentation-only for EVERYONE
+    (the send side's existing rule). The per-instance fallback must NOT let each ambiguous
+    'Chip' record ITSELF as owner — that is the divergence class this PR exists to stop."""
+
+    @pytest.mark.asyncio
+    async def test_ambiguous_name_mention_records_no_owner_on_any_instance(self):
+        class _AmbiguousRelay(_FakeRelay):
+            NAMES = {CHIP: "Chip", BUDDY: "Buddy", AL: "Chip"}
+
+            async def __call__(self, args, *, input_text=None):
+                if args[:2] == ["channels", "members"]:
+                    rows = [
+                        {"pubkey": CHIP, "role": "bot"},
+                        {"pubkey": BUDDY, "role": "bot"},
+                        {"pubkey": HUMAN, "role": "member"},
+                        {"pubkey": AL, "role": "bot"},
+                    ]
+                    return 0, json.dumps(rows), ""
+                return await super().__call__(args, input_text=input_text)
+
+        chip = _make_agent(CHIP, "Chip", relay=_AmbiguousRelay())
+        buddy = _make_agent(BUDDY, "Buddy", relay=_AmbiguousRelay())
+        await _feed((chip, buddy), _top_level(ROOT_EVT, "@Chip hi", created_at=1000))
+        # Dispatch is unchanged: the instance whose name matches still answers (_is_addressed).
+        assert chip.handle_message.call_count == 1
+        assert buddy.handle_message.call_count == 0  # Buddy's name is not in the message
+        assert not chip._thread_owners and not buddy._thread_owners  # nobody owns the thread
+        await _feed((chip, buddy), _in_thread(FOLLOW_EVT, "any update?", created_at=2000))
+        assert chip.handle_message.call_count == 1  # un-mentioned follow-up: no owner, no dispatch
+        assert buddy.handle_message.call_count == 0
+
 
 # ── 4. No owner, no dispatch ──────────────────────────────────────────────
 
@@ -272,10 +376,40 @@ class TestUnchangedPaths:
         await _feed((chip, buddy), reply)
         assert chip.handle_message.call_count == 2  # reply-to-own counts as addressed
         assert buddy.handle_message.call_count == 0
-        # …and ownership follows the reply (Chip was the addressee of the exchange).
+        # …ownership stays where the root mention put it (reply-to-own is instance-local and
+        # never feeds the map): the follow-up still reaches Chip as the established owner.
         await _feed((chip, buddy), _in_thread("next", "anything else?", created_at=4000))
         assert chip.handle_message.call_count == 3
         assert buddy.handle_message.call_count == 0
+
+    @pytest.mark.asyncio
+    async def test_reply_to_own_message_does_not_transfer_ownership(self):
+        """Review round 1 Major 2: reply-to-own is INSTANCE-LOCAL (only the authoring instance can
+        see it), so it must never feed the ownership map. Owner is Buddy here; the user replies to
+        Chip's message. Chip's instance must dispatch (reply-to-own counts as addressed) but must
+        NOT record itself as owner — otherwise the maps desync and BOTH agents hear the next
+        un-mentioned follow-up."""
+        chip, buddy = _pair()
+        await _feed((chip, buddy), _top_level(ROOT_EVT, "@Buddy help", created_at=1000))
+        assert buddy.handle_message.call_count == 1
+        assert buddy._thread_owners[ROOT_EVT] == BUDDY
+        # Chip posts in the thread; both instances know the parent was authored by Chip.
+        chip._remember_event_meta(CHANNEL, "chip-msg", CHIP, "on it")
+        buddy._remember_event_meta(CHANNEL, "chip-msg", CHIP, "on it")
+        await _feed((chip, buddy), _in_thread("chip-msg", "working on it", pubkey=CHIP, created_at=1500))
+        # Chip's instance: self-echo without p-tags to others -> records nothing; Buddy: bot author,
+        # un-mentioned, and the loop guard keeps it out anyway.
+        assert chip.handle_message.call_count == 0
+        # The user replies to Chip's message: only Chip's instance sees reply_to_is_own.
+        reply = _in_thread(FOLLOW_EVT, "thanks, more?", parent="chip-msg", created_at=2000)
+        await _feed((chip, buddy), reply)
+        assert chip.handle_message.call_count == 1  # reply-to-own still dispatches (unchanged)
+        assert buddy.handle_message.call_count == 2  # the owner hears the in-thread follow-up
+        assert chip._thread_owners[ROOT_EVT] == BUDDY  # maps AGREE: reply-to-own moved nothing
+        assert buddy._thread_owners[ROOT_EVT] == BUDDY
+        await _feed((chip, buddy), _in_thread("next", "anything else?", created_at=3000))
+        assert buddy.handle_message.call_count == 3  # the owner keeps the thread
+        assert chip.handle_message.call_count == 1  # Chip stays silent: no desync, no cross-talk
 
 
 # ── 7. Restart survival ───────────────────────────────────────────────────
@@ -316,6 +450,16 @@ class TestRestartSurvival:
         assert buddy._thread_owners.get(ROOT_EVT) == BUDDY  # latest address wins, chronologically
         await _feed((buddy,), _in_thread(FOLLOW_EVT, "un-mentioned follow-up", created_at=3000))
         assert buddy.handle_message.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_seed_path_skips_ownership_from_filtered_authors(self):
+        """Review round 1 minor 1: the startup re-seed honors the adapter allow-list like the live
+        path — a filtered-out author's historical message can never hand a thread over."""
+        history = [_top_level(ROOT_EVT, "@Buddy hi", pubkey=HUMAN, created_at=1000)]
+        buddy = _make_agent(BUDDY, "Buddy", relay=_FakeRelay(history=history))
+        buddy._allowed_pubkeys = {"e" * 64}  # HUMAN ("d" * 64) is filtered out
+        await buddy._seed_channel(CHANNEL, "group")
+        assert not buddy._thread_owners
 
     @pytest.mark.asyncio
     async def test_legacy_cursor_file_without_thread_owners_is_ignored(self, monkeypatch, tmp_path):

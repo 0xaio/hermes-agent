@@ -112,6 +112,23 @@ class _ScriptedCli:
             return queue[0]
         return 0, "[]", ""
 
+
+def _authz_sentinel_cli():
+    """Read-only CLI stub for the attachment-auth sentinels.
+
+    Per-thread owner gating resolves @-prose addresses through the TTL-cached member list, so
+    ``channels members`` (and its ``messages get`` fallback) legitimately run on inbound group
+    traffic. EVERYTHING else — sends, profile lookups, attachment fetches — must still never run
+    from these authorization paths, so any other subcommand raises.
+    """
+
+    async def cli(args, *, input_text=None):
+        if args[:2] in (["channels", "members"], ["messages", "get"]):
+            return 0, "[]", ""
+        raise AssertionError(f"authorization test invoked Buzz CLI: {' '.join(map(str, args[:3]))}")
+
+    return cli
+
 # ── bech32 / identity helpers ─────────────────────────────────────────────
 
 class TestBech32Helpers:
@@ -873,6 +890,7 @@ class TestInboundAttachments:
     @pytest.mark.asyncio
     async def test_failed_attachment_download_is_visible_to_agent(self):
         adapter = _make_adapter()
+        adapter._run_cli = _authz_sentinel_cli()
         adapter._download_attachment = AsyncMock(return_value=None)
         adapter._user_names[OTHER_PUBKEY] = "Other"
         adapter._channel_state[CHANNEL] = {
@@ -1003,6 +1021,7 @@ class TestInboundAttachments:
     @pytest.mark.asyncio
     async def test_excess_imeta_is_reported_while_accepted_files_remain_attached(self):
         adapter = _make_adapter()
+        adapter._run_cli = _authz_sentinel_cli()
         adapter._user_names[OTHER_PUBKEY] = "Other"
         adapter._channel_state[CHANNEL] = {
             "chat_type": "group",
@@ -1127,6 +1146,7 @@ class TestInboundAttachments:
     @pytest.mark.asyncio
     async def test_multiple_mixed_attachments_use_document_semantics(self):
         adapter = _make_adapter()
+        adapter._run_cli = _authz_sentinel_cli()
         adapter._user_names[OTHER_PUBKEY] = "Other"
         adapter._channel_state[CHANNEL] = {
             "chat_type": "group",
@@ -1301,7 +1321,7 @@ class TestInboundAttachments:
         authorization,
     ):
         adapter = _make_adapter()
-        adapter._run_cli = AsyncMock(side_effect=AssertionError("authorization test invoked Buzz CLI"))
+        adapter._run_cli = _authz_sentinel_cli()
         adapter._resolve_user_name = AsyncMock(return_value="Other")
         adapter._allowed_pubkeys = {OTHER_PUBKEY}
         if authorization is None:
@@ -1343,7 +1363,7 @@ class TestInboundAttachments:
     @pytest.mark.asyncio
     async def test_explicit_true_gateway_authority_caches_attachment(self):
         adapter = _make_adapter()
-        adapter._run_cli = AsyncMock(side_effect=AssertionError("authorization test invoked Buzz CLI"))
+        adapter._run_cli = _authz_sentinel_cli()
         adapter._resolve_user_name = AsyncMock(return_value="Other")
         authorization_check = MagicMock(return_value=True)
         adapter.set_authorization_check(authorization_check)
@@ -1395,7 +1415,7 @@ class TestInboundAttachments:
         runner.pairing_store.is_approved.return_value = False
 
         adapter = _make_adapter()
-        adapter._run_cli = AsyncMock(side_effect=AssertionError("authorization test invoked Buzz CLI"))
+        adapter._run_cli = _authz_sentinel_cli()
         adapter._resolve_user_name = AsyncMock(return_value="Other")
         adapter._allowed_pubkeys = {OTHER_PUBKEY}
         adapter.set_authorization_check(runner._make_adapter_auth_check(adapter.platform))
@@ -1439,6 +1459,7 @@ class TestInboundAttachments:
         expected_type,
     ):
         adapter = _make_adapter()
+        adapter._run_cli = _authz_sentinel_cli()
         adapter._user_names[OTHER_PUBKEY] = "Other"
         adapter._channel_state[CHANNEL] = {
             "chat_type": "group",
