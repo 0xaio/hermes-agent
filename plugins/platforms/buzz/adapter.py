@@ -598,7 +598,9 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
         self._ws_ready: Optional[asyncio.Event] = None
         # Live WebSocket for outbound ephemeral events (presence/typing); None in poll mode.
         self._ws_ref = None
-        self._typing_last: dict[str, float] = {}  # chat_id -> monotonic time of last typing publish
+        # (chat_id, thread_root or "") -> monotonic time of last typing publish. Per-thread keying so
+        # two concurrent threads in one channel don't starve each other's pulses through the throttle.
+        self._typing_last: dict[tuple, float] = {}
         self._runtime_record_ts = 0  # last published kind:10100 created_at (writer discipline)
         self._membership_since = self._poll_count = 0
         # Channels the relay permanently rejected ("restricted"); persists across reconnects so we never re-subscribe.
@@ -966,17 +968,38 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
         return SendResult(success=True, message_id=event_id)
 
     async def send_typing(self, chat_id: str, metadata=None) -> None:
-        """Kind:20002 typing indicator over the live WebSocket; poll mode has none (ephemeral kinds)."""
+        """Kind:20002 typing indicator over the live WebSocket; poll mode has none (ephemeral kinds).
+
+        When the turn runs inside a thread the gateway passes its metadata (``{"thread_id": <root>}``);
+        the pulse then carries an ``e`` reply ref so the desktop client shows it in that thread's panel
+        instead of at channel level. The scope mirrors the reply delivery routing (``_reply_args``):
+        positively-classified DMs and ``reply_to_mode=off`` post flat, so their pulses stay
+        channel-scoped even when a thread root is present. Turns without a ``thread_id`` keep the
+        channel-scoped shape. The throttle is keyed per (chat, thread) so concurrent threads don't
+        starve each other; aged-out keys are evicted so the map stays bounded.
+        """
         websocket = self._ws_ref
         if websocket is None or not self._private_key or not chat_id:
             return
+        thread_root = metadata.get("thread_id") if isinstance(metadata, dict) else None
+        # Same flat-vs-thread policy as _reply_args: the pulse may only hide in a thread when the
+        # reply itself would be anchored with --reply-to. A preserved inbound thread_id survives
+        # reply_to_mode=off (that mode only stops synthesizing roots), so gate on delivery here too.
+        if thread_root and (self._reply_to_mode == "off"
+                            or (self._channel_state.get(str(chat_id)) or {}).get("chat_type") == "dm"):
+            thread_root = None
         now = time.monotonic()
-        last = self._typing_last.get(chat_id)
+        # Evict keys older than the throttle window: they can no longer suppress anything, and every
+        # answered top-level message synthesizes a fresh thread root, so the map would grow without bound.
+        for stale in [key for key, ts in self._typing_last.items() if now - ts >= _TYPING_THROTTLE_SECS]:
+            del self._typing_last[stale]
+        throttle_key = (str(chat_id), str(thread_root) if thread_root else "")
+        last = self._typing_last.get(throttle_key)
         if last is not None and now - last < _TYPING_THROTTLE_SECS:
             return
-        self._typing_last[chat_id] = now
+        self._typing_last[throttle_key] = now
         try:
-            event = _presence.typing_event(self._private_key, chat_id)
+            event = _presence.typing_event(self._private_key, chat_id, thread_root=thread_root)
             await websocket.send(json.dumps(["EVENT", event], separators=(",", ":")))
         except Exception:  # best-effort indicator: a dropped socket or signing error must never fail the turn
             logger.debug("Buzz: typing indicator failed for %s", str(chat_id)[:12], exc_info=True)

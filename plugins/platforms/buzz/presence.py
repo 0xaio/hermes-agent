@@ -6,7 +6,7 @@ single missed heartbeat cannot flap presence and a crash expires within three mi
 is a replaceable agent-authored runtime record whose explicit ``status`` survives the owner-policy
 overlay in owned-agent discovery (New Message / member-add / search); its other fields are
 untrusted there, so only truthful ones are written. Kind:20002 is the ephemeral typing indicator,
-channel-scoped by an ``h`` tag.
+channel-scoped by an ``h`` tag and optionally thread-scoped by an ``e`` ``reply`` ref.
 
 All events are signed with the same dependency-free BIP-340 signer used for NIP-42 AUTH
 (``nostr_auth.py``) — no new dependencies.
@@ -86,6 +86,19 @@ def runtime_record_event(
         private_key, 10100, json.dumps(content, separators=(",", ":")), created_at=created_at)
 
 
-def typing_event(private_key: str, channel_id: str) -> dict[str, Any]:
-    """Kind:20002 — ephemeral typing indicator scoped to one channel via the ``h`` tag."""
-    return build_signed_event(private_key, 20002, "", tags=[["h", str(channel_id)]])
+def typing_event(
+    private_key: str, channel_id: str, thread_root: Optional[str] = None,
+) -> dict[str, Any]:
+    """Kind:20002 — ephemeral typing indicator scoped to one channel via the ``h`` tag.
+
+    With *thread_root* (the root event id of the thread being answered), an ``e`` ref carrying the
+    ``reply`` marker is appended so the desktop client renders the pulse in that thread's panel
+    instead of the channel timeline. The client (``buzz-app/src/features/relay/typing.ts``)
+    silently drops malformed refs, so the tag shape must be exact: a 4-element
+    ``["e", <64-hex id>, "", "reply"]``; exactly one ``reply`` ref is the minimal valid
+    thread-scoped pulse. Without a thread root the event is byte-identical to the channel-scoped
+    form it has always been."""
+    tags: list = [["h", str(channel_id)]]
+    if thread_root:
+        tags.append(["e", str(thread_root), "", "reply"])
+    return build_signed_event(private_key, 20002, "", tags=tags)

@@ -793,3 +793,162 @@ async def test_ws_discovery_task_cancelled_when_connection_exits(monkeypatch):
 
     assert started, "discovery task was never started with the connection"
     assert all(t.done() for t in started), "discovery task outlived its connection"
+
+
+# ── thread-scoped typing pulses (kind:20002 e refs) ────────────────────────
+
+TYPING_THREAD_ROOT = "ab" * 32
+TYPING_OTHER_ROOT = "cd" * 32
+
+
+class _RecordingWebSocket:
+    """Records outbound frames; send_typing needs no handshake, just ``send``."""
+
+    def __init__(self):
+        self.sent = []
+
+    async def send(self, raw):
+        self.sent.append(json.loads(raw))
+
+
+def _typing_events(ws):
+    """Every kind:20002 EVENT frame recorded on a _RecordingWebSocket."""
+    return [
+        frame[1]
+        for frame in ws.sent
+        if frame[0] == "EVENT" and frame[1].get("kind") == 20002
+    ]
+
+
+def _thread_ref(event):
+    """The event's single ``e`` ref tag, or None when there is not exactly one."""
+    refs = [tag for tag in event.get("tags", []) if tag[0] == "e"]
+    return refs[0] if len(refs) == 1 else None
+
+
+@pytest.mark.asyncio
+async def test_send_typing_in_thread_scopes_pulse_to_thread_root():
+    adapter = _make_adapter()
+    ws = _RecordingWebSocket()
+    adapter._ws_ref = ws
+
+    await adapter.send_typing(CHANNEL, {"thread_id": TYPING_THREAD_ROOT})
+
+    events = _typing_events(ws)
+    assert len(events) == 1
+    event = events[0]
+    assert event["kind"] == 20002
+    assert event["content"] == ""
+    assert ["h", CHANNEL] in event["tags"]
+    # Minimal valid thread-scoped pulse: exactly one e ref carrying the reply marker.
+    assert _thread_ref(event) == ["e", TYPING_THREAD_ROOT, "", "reply"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("metadata", [None, {}, {"thread_id": None}, {"thread_id": ""}])
+async def test_send_typing_without_thread_keeps_channel_scoped_shape(metadata):
+    adapter = _make_adapter()
+    ws = _RecordingWebSocket()
+    adapter._ws_ref = ws
+
+    await adapter.send_typing(CHANNEL, metadata)
+
+    events = _typing_events(ws)
+    assert len(events) == 1
+    # No thread root → the channel-scoped shape it has always been: h tag only, no e refs.
+    assert events[0]["tags"] == [["h", CHANNEL]]
+
+
+def test_typing_event_thread_ref_matches_buzz_client_contract():
+    # buzz-app typing.ts receive() silently drops malformed refs: at most two e refs,
+    # each a 4-element ["e", <64-hex>, "", marker] with marker in {"root", "reply"},
+    # and exactly one "reply" marker whenever any ref is present.
+    presence = _buzz_mod._presence
+    event = presence.typing_event(TEST_PRIVATE_KEY, CHANNEL, thread_root=TYPING_THREAD_ROOT)
+    h_tags = [tag for tag in event["tags"] if tag[0] == "h"]
+    e_refs = [tag for tag in event["tags"] if tag[0] == "e"]
+    assert len(h_tags) == 1 and h_tags[0][1] == CHANNEL
+    assert len(e_refs) == 1
+    ref = e_refs[0]
+    assert len(ref) == 4
+    assert ref[1] == TYPING_THREAD_ROOT and len(ref[1]) == 64
+    assert all(c in "0123456789abcdef" for c in ref[1])
+    assert ref[2] == "" and ref[3] == "reply"
+    # Without a thread root the pulse keeps the channel-scoped shape (no e refs at all).
+    plain = presence.typing_event(TEST_PRIVATE_KEY, CHANNEL)
+    assert [tag for tag in plain["tags"] if tag[0] == "e"] == []
+
+
+@pytest.mark.asyncio
+async def test_send_typing_throttle_is_keyed_per_thread():
+    adapter = _make_adapter()
+    ws = _RecordingWebSocket()
+    adapter._ws_ref = ws
+
+    await adapter.send_typing(CHANNEL, {"thread_id": TYPING_THREAD_ROOT})
+    # A second thread in the same channel must not be starved by the first pulse.
+    await adapter.send_typing(CHANNEL, {"thread_id": TYPING_OTHER_ROOT})
+    assert len(_typing_events(ws)) == 2
+    # A repeat in the same thread is still throttled.
+    await adapter.send_typing(CHANNEL, {"thread_id": TYPING_THREAD_ROOT})
+    assert len(_typing_events(ws)) == 2
+    # The channel-level key is independent of the thread keys.
+    await adapter.send_typing(CHANNEL, None)
+    assert len(_typing_events(ws)) == 3
+
+
+@pytest.mark.asyncio
+async def test_send_typing_reply_to_mode_off_keeps_pulse_channel_scoped():
+    # Review round 1: reply_to_mode=off suppresses --reply-to, so answers post flat even when the
+    # inbound message carried a real thread root (_dispatch_message preserves it; the mode only
+    # stops synthesizing roots). The pulse must not hide in a thread panel while the reply lands
+    # in the channel.
+    adapter = _make_adapter(extra={"reply_in_thread": False})
+    ws = _RecordingWebSocket()
+    adapter._ws_ref = ws
+
+    await adapter.send_typing(CHANNEL, {"thread_id": TYPING_THREAD_ROOT})
+
+    events = _typing_events(ws)
+    assert len(events) == 1
+    assert events[0]["tags"] == [["h", CHANNEL]]
+
+
+@pytest.mark.asyncio
+async def test_send_typing_positive_dm_keeps_pulse_channel_scoped():
+    # Positively-classified DMs post flat too (see _reply_args); a thread root must not scope them.
+    adapter = _make_adapter()
+    adapter._channel_state[CHANNEL] = {"chat_type": "dm"}
+    ws = _RecordingWebSocket()
+    adapter._ws_ref = ws
+
+    await adapter.send_typing(CHANNEL, {"thread_id": TYPING_THREAD_ROOT})
+
+    events = _typing_events(ws)
+    assert len(events) == 1
+    assert events[0]["tags"] == [["h", CHANNEL]]
+
+
+@pytest.mark.asyncio
+async def test_typing_throttle_evicts_stale_keys_and_suppresses_active(monkeypatch):
+    # Review round 1: every answered top-level message synthesizes a fresh thread root, so throttle
+    # keys must age out with the monotonic window instead of accumulating forever.
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(time, "monotonic", lambda: clock["now"])
+    adapter = _make_adapter()
+    ws = _RecordingWebSocket()
+    adapter._ws_ref = ws
+
+    await adapter.send_typing(CHANNEL, {"thread_id": TYPING_THREAD_ROOT})
+    await adapter.send_typing(CHANNEL, {"thread_id": TYPING_OTHER_ROOT})
+    assert len(_typing_events(ws)) == 2
+    # Inside the window: a repeat is suppressed and nothing is evicted.
+    clock["now"] = 1005.0
+    await adapter.send_typing(CHANNEL, {"thread_id": TYPING_THREAD_ROOT})
+    assert len(_typing_events(ws)) == 2
+    assert len(adapter._typing_last) == 2
+    # Past the window: the stale keys are gone and the fresh pulse goes out.
+    clock["now"] = 1016.0
+    await adapter.send_typing(CHANNEL, {"thread_id": TYPING_OTHER_ROOT})
+    assert len(_typing_events(ws)) == 3
+    assert set(adapter._typing_last) == {(CHANNEL, TYPING_OTHER_ROOT)}
