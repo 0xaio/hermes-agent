@@ -952,3 +952,46 @@ async def test_typing_throttle_evicts_stale_keys_and_suppresses_active(monkeypat
     await adapter.send_typing(CHANNEL, {"thread_id": TYPING_OTHER_ROOT})
     assert len(_typing_events(ws)) == 3
     assert set(adapter._typing_last) == {(CHANNEL, TYPING_OTHER_ROOT)}
+
+
+# ── Presence heartbeat ────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_presence_heartbeat_keeps_running_after_a_publish_error(monkeypatch):
+    """A failed heartbeat must not end the task: the connection loop treats any finished task as a
+    dead socket and would drop a healthy inbound connection."""
+    adapter = _make_adapter()
+    monkeypatch.setattr(_buzz_mod, "_PRESENCE_HEARTBEAT_SECS", 0)
+    statuses = []
+
+    async def publish(_websocket, status):
+        statuses.append(status)
+        if len(statuses) == 1:
+            raise ValueError("signing failed")
+
+    adapter._publish_presence = publish
+    task = asyncio.create_task(adapter._presence_heartbeat(object()))
+    for _ in range(10):
+        await asyncio.sleep(0)
+    try:
+        assert not task.done()
+        assert len(statuses) >= 2
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_presence_heartbeat_surfaces_a_closed_socket():
+    """A closed socket still ends the task so the connection loop reconnects."""
+    from websockets.exceptions import ConnectionClosedError
+
+    adapter = _make_adapter()
+
+    async def publish(_websocket, _status):
+        raise ConnectionClosedError(None, None)
+
+    adapter._publish_presence = publish
+    with pytest.raises(ConnectionClosedError):
+        await adapter._presence_heartbeat(object())

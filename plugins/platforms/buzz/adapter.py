@@ -1376,16 +1376,16 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
         """Publish ``online`` now and every 60 s while the socket lives (relay TTL is 3× that)."""
         from websockets.exceptions import ConnectionClosed
 
-        try:
-            await self._publish_presence(websocket, "online")
-            logger.debug("Buzz: presence online published")
-            while True:
-                await asyncio.sleep(_PRESENCE_HEARTBEAT_SECS)
+        while True:
+            try:
                 await self._publish_presence(websocket, "online")
-        except (asyncio.CancelledError, ConnectionClosed):
-            raise  # dead socket: let the outer loop tear down and reconnect
-        except Exception:
-            logger.warning("Buzz: presence heartbeat stopped", exc_info=True)
+            except (asyncio.CancelledError, ConnectionClosed):
+                raise  # dead socket: let the outer loop tear down and reconnect
+            except Exception:
+                # Presence is best-effort. Returning here would end the connection's task set
+                # (FIRST_COMPLETED) and drop a healthy inbound socket over a missed heartbeat.
+                logger.warning("Buzz: presence heartbeat failed; retrying next interval", exc_info=True)
+            await asyncio.sleep(_PRESENCE_HEARTBEAT_SECS)
 
     async def _publish_runtime_record(self, status: str = "online") -> None:
         """Kind:10100 replaceable runtime record — discovery surfaces read its explicit ``status``."""
