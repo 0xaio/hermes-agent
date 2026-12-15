@@ -1384,23 +1384,31 @@ class GatewaySlashCommandsMixin(
         return "\n".join(lines + ["", t("gateway.bundles.invoke_hint")])
 
     @staticmethod
-    def _sibling_approval_session_keys(session_key: str) -> list[str]:
-        """Same-chat sibling sessions holding pending approvals (Buzz threads own separate keys)."""
+    def _sibling_approval_session_key(event: MessageEvent, session_key: str) -> Optional[str]:
+        """The one other session of this Buzz chat where the sender has an approval pending, for a
+        ``/approve`` or ``/deny`` typed at channel level (Buzz keys every thread root as its own
+        session, so the top-level message never shares a key with the thread that is waiting).
+        ``None`` from inside a thread, and when several threads wait: an answer must never land on
+        an approval the sender was not looking at."""
         from gateway.run import _parse_session_key
-        from approval.gate import pending_gateway_approval_sessions
+        from approval.gate import list_gateway_approval_authority, pending_gateway_approval_sessions
         target = _parse_session_key(session_key)
         if not target or target.get("platform") != "buzz":
-            return []
-        siblings = []
-        for candidate in pending_gateway_approval_sessions():
-            if candidate == session_key:
-                continue
-            parsed = _parse_session_key(candidate)
-            if (parsed and parsed.get("platform") == target.get("platform")
-                    and parsed.get("chat_id") == target.get("chat_id")
-                    and parsed.get("profile") == target.get("profile")):
-                siblings.append(candidate)
-        return siblings
+            return None
+        thread_id = event.source.thread_id
+        if thread_id and str(thread_id) != str(event.message_id or ""):
+            return None
+        sender = str(event.sender_id() or "")
+        scope = ("platform", "chat_id", "profile")
+        siblings = [
+            candidate for candidate in pending_gateway_approval_sessions()
+            if candidate != session_key
+            and (parsed := _parse_session_key(candidate))
+            and all(parsed.get(field) == target.get(field) for field in scope)
+            and any(str(a.get("requester_id") or "") == sender
+                    for a in list_gateway_approval_authority(candidate))
+        ]
+        return siblings[0] if len(siblings) == 1 else None
 
     def _blocking_approval_or_stale(self, event: MessageEvent, stale_key: str, none_key: str,
                                     resolve_all: bool = False, choice: str = "once"):
@@ -1419,21 +1427,13 @@ class GatewaySlashCommandsMixin(
                 session_key, event.sender_id(), resolve_all=resolve_all, choice=choice,
                 admin_ids=policy_for_runner_source(self, event.source), admitted=answer_admitted(event))
             return (session_key, refusal_text(requester), []) if requester else (session_key, None, ids)
-        # Buzz keys every thread root as its own session, so a /approve typed at channel level
-        # would never reach an approval waiting inside a thread. Fall back to a sibling session of
-        # the same chat, and only for the sender who requested it (never another user's approval).
-        from gateway.approval_actor import answerable_request_ids
-        from gateway.slash_access import policy_for_runner_source
-        from approval.gate import list_gateway_approval_authority
-        sender = str(event.sender_id() or "")
-        admin_policy = policy_for_runner_source(self, event.source)
-        for sibling in self._sibling_approval_session_keys(session_key):
-            if not any(str(a.get("requester_id") or "") == sender
-                       for a in list_gateway_approval_authority(sibling)):
-                continue
-            ids, requester = answerable_request_ids(
+        if (sibling := self._sibling_approval_session_key(event, session_key)) is not None:
+            from gateway.relay.admitted_authors import answer_admitted
+            from gateway.approval_actor import answerable_request_ids
+            from gateway.slash_access import policy_for_runner_source
+            ids, _requester = answerable_request_ids(
                 sibling, event.sender_id(), resolve_all=resolve_all, choice=choice,
-                admin_ids=admin_policy)
+                admin_ids=policy_for_runner_source(self, event.source), admitted=answer_admitted(event))
             if ids:
                 return sibling, None, ids
         _approval_state = self._peek_session_state(session_key)
