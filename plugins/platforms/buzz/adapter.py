@@ -147,7 +147,8 @@ _WS_AUTH_TIMEOUT = 20.0
 # Presence lease: the relay stores kind:20001 with a 180 s TTL (three 60 s heartbeat windows), so a
 # single missed heartbeat cannot flap presence and a crash expires within three minutes.
 _PRESENCE_HEARTBEAT_SECS = 60
-_TYPING_THROTTLE_SECS = 15
+# Clients show a typing pulse for 8 s from its created_at; Buzz's own agents re-send every 3 s.
+_TYPING_THROTTLE_SECS = 3
 # Last-resort read bound: an unsurfaced relay-side close (CLOSE_WAIT) would leave us "connected" with inbound stopped.
 # The library keepalive (ping_interval/ping_timeout below) should catch a dead relay first, but a relay-side
 # close the transport never surfaces (observed as a CLOSE_WAIT socket with the loop parked on recv, #98097)

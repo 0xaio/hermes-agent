@@ -943,15 +943,31 @@ async def test_typing_throttle_evicts_stale_keys_and_suppresses_active(monkeypat
     await adapter.send_typing(CHANNEL, {"thread_id": TYPING_OTHER_ROOT})
     assert len(_typing_events(ws)) == 2
     # Inside the window: a repeat is suppressed and nothing is evicted.
-    clock["now"] = 1005.0
+    clock["now"] = 1001.0
     await adapter.send_typing(CHANNEL, {"thread_id": TYPING_THREAD_ROOT})
     assert len(_typing_events(ws)) == 2
     assert len(adapter._typing_last) == 2
     # Past the window: the stale keys are gone and the fresh pulse goes out.
-    clock["now"] = 1016.0
+    clock["now"] = 1004.0
     await adapter.send_typing(CHANNEL, {"thread_id": TYPING_OTHER_ROOT})
     assert len(_typing_events(ws)) == 3
     assert set(adapter._typing_last) == {(CHANNEL, TYPING_OTHER_ROOT)}
+
+
+@pytest.mark.asyncio
+async def test_typing_is_refreshed_inside_the_clients_display_window(monkeypatch):
+    """Buzz clients drop a pulse 8 s after its created_at, so a long turn must re-send well inside
+    that window or the indicator blinks off between pulses."""
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(time, "monotonic", lambda: clock["now"])
+    adapter = _make_adapter()
+    ws = _RecordingWebSocket()
+    adapter._ws_ref = ws
+
+    await adapter.send_typing(CHANNEL, None)
+    clock["now"] = 1006.0
+    await adapter.send_typing(CHANNEL, None)
+    assert len(_typing_events(ws)) == 2
 
 
 # ── Presence heartbeat ────────────────────────────────────────────────────
