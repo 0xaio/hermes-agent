@@ -603,7 +603,6 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
         # (chat_id, thread_root or "") -> monotonic time of last typing publish. Per-thread keying so
         # two concurrent threads in one channel don't starve each other's pulses through the throttle.
         self._typing_last: dict[tuple, float] = {}
-        self._runtime_record_ts = 0  # last published kind:10100 created_at (writer discipline)
         self._membership_since = self._poll_count = 0
         # Channels the relay permanently rejected ("restricted"); persists across reconnects so we never re-subscribe.
         # channel_id -> { "chat_type", "last_ts", "seen": OrderedDict[event_id, None], "event_meta":
@@ -762,11 +761,7 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
             self.relay_url, self._display_name or self._self_npub[:16], len(self._channel_state),
             transport_used, "" if transport_used == "websocket" else f", poll interval {self.poll_interval:.1f}s",
         )
-        if transport_used == "websocket":
-            # Discovery surfaces (New Message / member-add / search) read the latest kind:10100 runtime record.
-            with contextlib.suppress(Exception):
-                await self._publish_runtime_record(status="online")
-        else:
+        if transport_used != "websocket":
             logger.debug("Buzz: poll transport — live presence (kind:20001) needs a WebSocket; skipping")
         self._wire_plugin_handlers(None)
         return True
@@ -1369,7 +1364,7 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
         elif message[0] == "NOTICE":
             logger.warning("Buzz: relay notice: %s", message[-1])
 
-    # ── Presence / runtime record ─────────────────────────────────────────
+    # ── Presence ─────────────────────────────────────────
 
     async def _publish_presence(self, websocket, status: str) -> None:
         """Send one signed kind:20001 over the live socket (ephemeral — WebSocket only)."""
@@ -1391,40 +1386,14 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
                 logger.warning("Buzz: presence heartbeat failed; retrying next interval", exc_info=True)
             await asyncio.sleep(_PRESENCE_HEARTBEAT_SECS)
 
-    async def _publish_runtime_record(self, status: str = "online") -> None:
-        """Kind:10100 replaceable runtime record — discovery surfaces read its explicit ``status``."""
-        websocket = self._ws_ref
-        if websocket is None or not self._private_key:
-            return
-        owner_pubkey = ""
-        tag = (getattr(self, "_auth_tag", "") or "").strip()
-        if tag:
-            try:
-                owner_pubkey = _nostr_auth.parse_auth_tag(tag, "BUZZ_AUTH_TAG")[1]
-            except ValueError:
-                pass
-        # Writer discipline: stamp strictly ahead of our own last record so a same-second republish
-        # (e.g. connect→immediate disconnect) cannot lose the NIP-16 created_at tie-break to an id.
-        ts = max(int(time.time()), self._runtime_record_ts + 1) if self._runtime_record_ts else int(time.time())
-        event = _presence.runtime_record_event(
-            self._private_key, name=self._display_name or "", owner_pubkey=owner_pubkey, status=status,
-            created_at=ts)
-        self._runtime_record_ts = ts
-        await websocket.send(json.dumps(["EVENT", event], separators=(",", ":")))
-
     async def _publish_offline(self) -> None:
         """Best-effort ``offline`` on a live socket before teardown; TTL expiry covers crashes."""
         websocket = self._ws_ref
         if websocket is None or not self._private_key:
             return
 
-        async def _send_both() -> None:
-            await self._publish_presence(websocket, "offline")
-            with contextlib.suppress(Exception):
-                await self._publish_runtime_record(status="offline")
-
         try:
-            await asyncio.wait_for(_send_both(), timeout=3)
+            await asyncio.wait_for(self._publish_presence(websocket, "offline"), timeout=3)
             logger.debug("Buzz: presence offline published")
         except Exception:
             logger.debug("Buzz: offline publish skipped (socket gone?)", exc_info=True)

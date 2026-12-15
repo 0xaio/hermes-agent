@@ -1,12 +1,13 @@
-"""Signed Buzz presence + runtime-record events for the gateway adapter.
+"""Signed Buzz presence and typing events for the gateway adapter.
 
 Kind:20001 (ephemeral, WebSocket-only — the HTTP bridge rejects ephemeral kinds) carries a bare
 status string; the relay stores it in Redis with a 180 s TTL (three 60 s heartbeat windows), so a
-single missed heartbeat cannot flap presence and a crash expires within three minutes. Kind:10100
-is a replaceable agent-authored runtime record whose explicit ``status`` survives the owner-policy
-overlay in owned-agent discovery (New Message / member-add / search); its other fields are
-untrusted there, so only truthful ones are written. Kind:20002 is the ephemeral typing indicator,
-channel-scoped by an ``h`` tag and optionally thread-scoped by an ``e`` ``reply`` ref.
+single missed heartbeat cannot flap presence and a crash expires within three minutes. It is the
+only source of an agent's displayed status. Kind:10100 is deliberately NOT written here: it is the
+replaceable agent profile whose content the relay reads for ``channel_add_policy`` (and mobile for
+``respond_to``), so publishing a status record there would replace those settings. Kind:20002 is
+the ephemeral typing indicator, channel-scoped by an ``h`` tag and optionally thread-scoped by an
+``e`` ``reply`` ref.
 
 All events are signed with the same dependency-free BIP-340 signer used for NIP-42 AUTH
 (``nostr_auth.py``) — no new dependencies.
@@ -40,13 +41,12 @@ def _nostr_auth():
 
 def build_signed_event(
     private_key: str, kind: int, content: str, tags: Optional[list] = None,
-    created_at: Optional[int] = None,
 ) -> dict[str, Any]:
     """Serialize + sign one Nostr event (same canonical form as the NIP-42 AUTH events)."""
     _nostr = _nostr_auth()
 
     pubkey = _nostr.public_key_hex(private_key)
-    timestamp = int(time.time()) if created_at is None else int(created_at)
+    timestamp = int(time.time())
     tags = list(tags or [])
     serialized = json.dumps(
         [0, pubkey, timestamp, kind, tags, content], separators=(",", ":"), ensure_ascii=False
@@ -66,24 +66,6 @@ def build_signed_event(
 def presence_event(private_key: str, status: str) -> dict[str, Any]:
     """Kind:20001 — bare status string (``online``/``away``/``offline``), no tags (desktop format)."""
     return build_signed_event(private_key, 20001, status)
-
-
-def runtime_record_event(
-    private_key: str, *, name: str = "", owner_pubkey: str = "", status: str = "online",
-    created_at: Optional[int] = None,
-) -> dict[str, Any]:
-    """Kind:10100 — replaceable runtime record; discovery trusts only the explicit ``status``.
-
-    *created_at* exists for writer discipline: NIP-16 replacement orders by
-    ``created_at DESC, id ASC``, so a same-second republish can lose the tie-break to a random id."""
-    content: dict[str, Any] = {}
-    if name:
-        content["name"] = name
-    if owner_pubkey:
-        content["owner_pubkey"] = owner_pubkey
-    content["status"] = status
-    return build_signed_event(
-        private_key, 10100, json.dumps(content, separators=(",", ":")), created_at=created_at)
 
 
 def typing_event(

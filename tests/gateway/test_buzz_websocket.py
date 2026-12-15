@@ -1011,3 +1011,16 @@ async def test_presence_heartbeat_surfaces_a_closed_socket():
     adapter._publish_presence = publish
     with pytest.raises(ConnectionClosedError):
         await adapter._presence_heartbeat(object())
+
+
+@pytest.mark.asyncio
+async def test_going_offline_publishes_presence_and_leaves_the_agent_profile_alone():
+    """Status lives in kind:20001 only. Kind:10100 is the replaceable agent profile the relay reads
+    for ``channel_add_policy``; writing a status record there would replace it."""
+    adapter = _make_adapter()
+    ws = _RecordingWebSocket()
+    adapter._ws_ref = ws
+
+    await adapter._publish_offline()
+
+    assert [(frame[1]["kind"], frame[1]["content"]) for frame in ws.sent] == [(20001, "offline")]
