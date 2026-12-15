@@ -1,6 +1,6 @@
 # Workflows disabled
 
-The 49 workflow YAML files and README.md that used to live in
+The 59 workflow YAML files and README.md that used to live in
 `.github/workflows/` were removed in this commit.
 
 Why: this Forgejo instance has no Actions runner. Forgejo reads
