@@ -24,6 +24,7 @@ like live relay traffic, following tests/gateway/test_buzz_thread_topology.py.
 """
 
 import importlib.util
+import asyncio
 import json
 import sys
 from pathlib import Path
@@ -222,6 +223,32 @@ class TestMultiAddress:
         await _feed((chip, buddy), _in_thread(FOLLOW_EVT, "and now?", created_at=2000))
         assert buddy.handle_message.call_count == 2  # the owner hears the follow-up
         assert chip.handle_message.call_count == 1  # no cross-talk to the other mentioned agent
+
+
+class TestProfileLookupBound:
+
+    @pytest.mark.asyncio
+    async def test_cold_channel_name_lookups_are_bounded(self):
+        """Text-only address resolution runs before the mention gate, so a cold 40-member channel
+        must not start 40 CLI subprocesses at once."""
+        members = [f"{i:064x}" for i in range(1, 41)]
+        running = peak = 0
+
+        async def relay(args, *, input_text=None):
+            nonlocal running, peak
+            if args[:2] == ["channels", "members"]:
+                return 0, json.dumps([{"pubkey": pk, "role": "member"} for pk in members]), ""
+            if args[:2] == ["users", "get"]:
+                running += 1
+                peak = max(peak, running)
+                await asyncio.sleep(0)
+                running -= 1
+                return 0, "[]", ""
+            return 0, "[]", ""
+
+        chip = _make_agent(CHIP, "Chip", relay=relay)
+        await chip._addressed_order(CHANNEL, _top_level(ROOT_EVT, "@someone hello"))
+        assert 0 < peak <= _buzz_mod._PROFILE_LOOKUP_CONCURRENCY
 
 
 # ── 3b. Bare identity tokens resolve identically everywhere ───────────────

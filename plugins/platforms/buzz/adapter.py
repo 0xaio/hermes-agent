@@ -104,6 +104,7 @@ _CLI_TIMEOUT = 30.0
 # Mention-resolution caches: member lists are hit on every publish containing "@"; names must not outlive a rename.
 _MEMBER_CACHE_TTL = 60.0
 _PROFILE_NAME_TTL = 300.0
+_PROFILE_LOOKUP_CONCURRENCY = 8  # ``users get`` subprocesses at once when a channel's names are cold
 # Thread roots with a recorded active addressee (per-thread ownership, LRU bound).
 _THREAD_OWNERS_CAP = 256
 # Inbound attachments download only after the gates pass and must match their declared NIP-94 size + SHA-256.
@@ -1928,8 +1929,16 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
             pk for pk in await self._channel_member_pubkeys(channel_id)
             if pk and pk != author and pk != self._self_pubkey
         ]
-        # Profile names fetched concurrently (TTL-cached; warm channels skip the CLI entirely).
-        fetched = await asyncio.gather(*(self._profile_display_name(pk) for pk in members))
+        # Names are only needed to resolve an "@Name"; bare npub/hex tokens match on the pubkey alone.
+        # TTL-cached, so warm channels skip the CLI; a cold one is bounded, since this runs before
+        # the mention gate on every watched channel and each miss is a CLI subprocess.
+        lookups = asyncio.Semaphore(_PROFILE_LOOKUP_CONCURRENCY)
+
+        async def _name(pk: str) -> str:
+            async with lookups:
+                return await self._profile_display_name(pk)
+
+        fetched = await asyncio.gather(*(_name(pk) for pk in members)) if "@" in content else [""] * len(members)
         names: dict[str, str] = dict(zip(members, fetched))
         if self._self_pubkey and self._self_pubkey != author:
             names[self._self_pubkey] = self._display_name
