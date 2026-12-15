@@ -1530,6 +1530,12 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
             self._channel_names.setdefault(ch_id, str(ch.get("name") or ch_id))
             if ch_id in self._restricted_channels:
                 continue
+            if self._known_not_dm(ch_id) and (self._channel_state.get(ch_id) or {}).get("chat_type") == "dm":
+                # A real channel that had only two members when it was first seen was latched (and
+                # persisted) as a DM; the relay's own type outranks that guess.
+                self._channel_state[ch_id]["chat_type"] = "group"
+                logger.info("Buzz: conversation %s is a %s channel, not a DM; treating it as a group",
+                            ch_id, ch.get("channel_type"))
             if self._may_reclassify_as_dm(ch_id):
                 # DM-shaped entries promote to DM — including ones already watched.
                 # See #77987, #87899, #99431.
@@ -1790,9 +1796,15 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
     def _may_reclassify_as_dm(self, channel_id: str) -> bool:
         """True when metadata does not rule out a DM (name "DM", empty description); missing metadata fails closed."""
         meta = self._channel_meta.get(channel_id)
-        if meta is None:
+        if meta is None or self._known_not_dm(channel_id):
             return False
         return str(meta.get("name") or "").strip() == "DM" and not str(meta.get("description") or "").strip()
+
+    def _known_not_dm(self, channel_id: str) -> bool:
+        """True when ``channels list`` reports a ``channel_type`` other than ``dm`` (the relay's own
+        classification: ``stream``, ``forum``, ``workflow``...). Absent on older CLIs, which settles nothing."""
+        channel_type = str((self._channel_meta.get(channel_id) or {}).get("channel_type") or "").strip().lower()
+        return bool(channel_type) and channel_type != "dm"
 
     def _p_tagged_to_self(self, event: dict) -> bool:
         """True when the signed event addresses this identity by pubkey."""
@@ -1829,7 +1841,7 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
         failed or empty query never re-runs on the next poll cycle. Any other shape (more members, self
         absent, the other a bot, malformed rows) stays "group" (fail closed, current behavior).
         """
-        if state["chat_type"] != "group":
+        if state["chat_type"] != "group" or self._known_not_dm(channel_id):
             return
         cache = self._membership_dm_cache
         if channel_id in cache:

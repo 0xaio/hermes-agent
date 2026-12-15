@@ -211,6 +211,40 @@ class TestDmClassificationByMembership:
         assert [d["message_id"] for d in adapter._dispatched] == ["e1"]
         assert adapter._dispatched[0]["chat_type"] == "dm"
 
+    @pytest.mark.asyncio
+    async def test_two_member_stream_channel_is_not_a_dm(self, adapter):
+        """A real channel with only the agent and its creator in it (so far) stays a group: the
+        relay's channel_type outranks the membership guess, and no membership query is spent."""
+        adapter._channel_meta[RENAMED_CHANNEL]["channel_type"] = "stream"
+        cli = self._discover(adapter, _ScriptedCli())
+        cli.script("channels", "members", [_member(SELF_PUBKEY), _member(OTHER_PUBKEY)])
+
+        await adapter._discover_dms(seed=False)
+
+        assert adapter._channel_state[RENAMED_CHANNEL]["chat_type"] == "group"
+        assert self._member_calls(cli) == []
+
+    @pytest.mark.asyncio
+    async def test_dm_typed_conversation_still_promotes_by_membership(self, adapter):
+        adapter._channel_meta[RENAMED_CHANNEL]["channel_type"] = "dm"
+        cli = self._discover(adapter, _ScriptedCli())
+        cli.script("channels", "members", [_member(SELF_PUBKEY), _member(OTHER_PUBKEY)])
+
+        await adapter._discover_dms(seed=False)
+
+        assert adapter._channel_state[RENAMED_CHANNEL]["chat_type"] == "dm"
+
+    @pytest.mark.asyncio
+    async def test_stream_channel_already_latched_as_dm_is_demoted(self, adapter):
+        """A latch persisted before channel_type was consulted is undone on the next discovery."""
+        adapter._channel_meta[RENAMED_CHANNEL]["channel_type"] = "stream"
+        adapter._channel_state[RENAMED_CHANNEL]["chat_type"] = "dm"
+        self._discover(adapter, _ScriptedCli())
+
+        await adapter._discover_dms(seed=False)
+
+        assert adapter._channel_state[RENAMED_CHANNEL]["chat_type"] == "group"
+
 
 @pytest.mark.asyncio
 async def test_channel_dropped_mid_membership_check_does_not_abort_discovery():
