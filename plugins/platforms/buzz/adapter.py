@@ -852,7 +852,9 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
     async def _mention_pubkeys_for(self, chat_id: str, content: str) -> list[str]:
         """Resolve ``@Name`` tokens to member pubkeys so genuine mentions notify while @-prose stays text.
         Word-bounded ("email@Fizz", "@@Fizz", "@FizzBuzz" don't wake Fizz; "@Riley!!" does); longer names
-        match first and consume their span; ambiguous names tag nobody."""
+        match first and consume their span; ambiguous names tag nobody. Returned in the order the
+        mentions appear in *content*: the CLI writes ``--mention`` flags as p-tags in the order given,
+        and the last p-tag names the thread's next owner."""
         if "@" not in content:
             return []
         by_name: dict[str, list[str]] = {}
@@ -869,18 +871,18 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
             if pk not in pks:
                 pks.append(pk)
             display.setdefault(key, name)
-        found: list[str] = []
+        found: list[tuple[int, str]] = []
         text = content
         for key in sorted(by_name, key=len, reverse=True):
             pattern = re.compile(r"(?<![\w@])@" + re.escape(display[key]) + r"(?!\w)", re.IGNORECASE)
-            if pattern.search(text):
+            if (match := pattern.search(text)):
                 pks = by_name[key]
-                if len(pks) == 1 and pks[0] not in found:
-                    found.append(pks[0])
+                if len(pks) == 1:
+                    found.append((match.start(), pks[0]))
                 # Consume the span either way so a shorter prefix name can't double-match
-                # and an ambiguous name stays presentation-only.
-                text = pattern.sub("\x00", text)
-        return found
+                # and an ambiguous name stays presentation-only (same length: positions stay valid).
+                text = pattern.sub(lambda m: "\x00" * len(m.group()), text)
+        return [pk for _, pk in sorted(found)]
 
     async def _run_message_send(self, args: list[str], content: str, mention_pubkeys: Optional[list[str]] = None):
         """Send with bounded recovery (each rung once): explicit ``--mention``s; on "not channel members" retry
