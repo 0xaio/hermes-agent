@@ -61,6 +61,13 @@ class _ApprovalEntry:
         self.expired = False
 
 
+def pending_gateway_approval_sessions() -> list[str]:
+    """Session keys holding unresolved gateway approvals (for same-chat sibling lookups)."""
+    from approval import gate as _gate
+    with _gate._lock:
+        return [key for key, queue in _gate._gateway_queues.items() if queue]
+
+
 def _identity_digest(text) -> str:
     return hashlib.sha256(str(text).encode("utf-8", "surrogatepass")).hexdigest()
 

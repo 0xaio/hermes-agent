@@ -25,7 +25,7 @@ from gateway.chat_mute import any_mutes, clear_chat_mute, event_muted, format_re
 from gateway.config import HomeChannel, Platform, PlatformConfig, persist_home_channel
 from gateway.platforms.base import BasePlatformAdapter, EphemeralReply, is_schedule_kind
 from gateway.platforms.event import MessageEvent
-from gateway.session import AsyncSessionStore, is_single_principal_session
+from gateway.session import AsyncSessionStore, is_single_principal_session, parse_session_key
 from gateway.session_detached import chat_running_key
 from gateway.session_transcript import TranscriptReadError
 from gateway.slash_commands_goals import GatewayGoalCommandsMixin
@@ -1537,6 +1537,35 @@ class GatewaySlashCommandsMixin(
             lines += [t("gateway.bundles.item", slug=info["slug"], desc=desc, count=len(skills))] + [f"    · {s}" for s in skills]
         return "\n".join(lines + ["", t("gateway.bundles.invoke_hint")])
 
+    @staticmethod
+    def _sibling_approvals(event: MessageEvent, session_key: str) -> Optional[tuple[str, list[str]]]:
+        """The one other session of this Buzz chat where the sender has an approval pending, and the
+        request ids that are the sender's own there (oldest first; never another member's), for a
+        ``/approve`` or ``/deny`` typed at channel level (Buzz keys every thread root as its own
+        session, so the top-level message never shares a key with the thread that is waiting).
+        ``None`` from inside a thread, and when several threads wait: an answer must never land on
+        an approval the sender was not looking at."""
+        from approval.gate import list_gateway_approval_authority
+        from approval.gateway_wait import pending_gateway_approval_sessions
+        target = parse_session_key(session_key)
+        if not target or target.get("platform") != "buzz":
+            return None
+        thread_id = event.source.thread_id
+        if thread_id and str(thread_id) != str(event.message_id or ""):
+            return None
+        if not (sender := str(event.sender_id() or "")):
+            return None
+        scope = ("platform", "chat_id", "profile")
+        siblings = [
+            (candidate, own) for candidate in pending_gateway_approval_sessions()
+            if candidate != session_key
+            and (parsed := parse_session_key(candidate))
+            and all(parsed.get(field) == target.get(field) for field in scope)
+            and (own := [str(a.get("request_id")) for a in list_gateway_approval_authority(candidate)
+                         if str(a.get("requester_id") or "") == sender])
+        ]
+        return siblings[0] if len(siblings) == 1 else None
+
     def _blocking_approval_or_stale(self, event: MessageEvent, stale_key: str, none_key: str,
                                     resolve_all: bool = False, choice: str = "once", target: str | None = None):
         """``(session_key, None, request_ids)`` when an agent thread is blocked on approval and the
@@ -1548,12 +1577,15 @@ class GatewaySlashCommandsMixin(
         A pending-approvals entry with no blocked thread is a stale prompt: drop it and say so."""
         from approval.gate import has_blocking_approval
         from approval.schedule_card import typed_answer_targets
-        session_key = self._session_key_for_source(event.source)
-        if has_blocking_approval(session_key):
+        session_key, own = self._session_key_for_source(event.source), None
+        if not has_blocking_approval(session_key) and (found := self._sibling_approvals(event, session_key)):
+            session_key, own = found
+        if own or has_blocking_approval(session_key):
             from gateway.relay.admitted_authors import answer_admitted
             from gateway.approval_actor import answerable_request_ids, refusal_text
             from gateway.slash_access import policy_for_runner_source
-            targets = typed_answer_targets(session_key, target=target, resolve_all=resolve_all, approve=choice != "deny")
+            targets = typed_answer_targets(session_key, target=target, resolve_all=resolve_all,
+                                           approve=choice != "deny", among=own)
             if targets is None:
                 return session_key, t("gateway.approve.choose_card"), []
             ids = []

@@ -104,6 +104,11 @@ _CLI_TIMEOUT = 30.0
 # Mention-resolution caches: member lists are hit on every publish containing "@"; names must not outlive a rename.
 _MEMBER_CACHE_TTL = 60.0
 _PROFILE_NAME_TTL = 300.0
+_PROFILE_LOOKUP_CONCURRENCY = 8  # ``users get`` subprocesses at once when a channel's names are cold
+# Thread roots with a recorded active addressee (per-thread ownership, LRU bound).
+_THREAD_OWNERS_CAP = 256
+# How long a "dm" guessed from membership stands before the member list is read again.
+_MEMBERSHIP_DM_RECHECK_SECS = 300.0
 # Inbound attachments download only after the gates pass and must match their declared NIP-94 size + SHA-256.
 _MAX_INBOUND_ATTACHMENTS = 4
 _MAX_INBOUND_ATTACHMENT_BYTES = 20 * 1024 * 1024
@@ -141,6 +146,11 @@ def _attachment_origin(value: str) -> Optional[tuple[str, int]]:
 
 # WebSocket transport (NIP-42 authenticated Nostr subscription).
 _WS_AUTH_TIMEOUT = 20.0
+# Presence lease: the relay stores kind:20001 with a 180 s TTL (three 60 s heartbeat windows), so a
+# single missed heartbeat cannot flap presence and a crash expires within three minutes.
+_PRESENCE_HEARTBEAT_SECS = 60
+# Clients show a typing pulse for 8 s from its created_at; Buzz's own agents re-send every 3 s.
+_TYPING_THROTTLE_SECS = 3
 # Last-resort read bound: an unsurfaced relay-side close (CLOSE_WAIT) would leave us "connected" with inbound stopped.
 # The library keepalive (ping_interval/ping_timeout below) should catch a dead relay first, but a relay-side
 # close the transport never surfaces (observed as a CLOSE_WAIT socket with the loop parked on recv, #98097)
@@ -237,6 +247,7 @@ def _load_sibling_file(name: str):
 
 
 _nostr_auth = _load_sibling("nostr_auth")
+_presence = _load_sibling("presence")
 
 # bech32 (BIP-173) npub <-> hex so mention detection and allow-lists accept either form.
 from gateway.authz_mixin import (
@@ -329,7 +340,22 @@ def _resolve_cli_path(configured: str = "") -> str:
     """Resolve the buzz binary: explicit config → ``buzz`` on PATH → ``~/bin/buzz``; "" if none."""
     if configured:
         p = Path(configured).expanduser()
-        return str(p) if p.is_file() else ""
+        if not p.is_file():
+            return ""
+        # Buzz Desktop puts the GUI executable at Contents/MacOS/Buzz and the CLI at
+        # Contents/Resources/bin/buzz. APFS is case-insensitive, so a configured
+        # ".../Contents/MacOS/buzz" passes is_file() and matches the GUI app: spawning it
+        # opens a second app instance that exits immediately, hands focus to the running
+        # one, and returns no CLI output. Prefer the CLI that ships beside it.
+        if p.parent.name == "MacOS" and p.parent.parent.name == "Contents":
+            bundled = p.parent.parent / "Resources" / "bin" / "buzz"
+            if bundled.is_file():
+                logger.warning(
+                    "Buzz: cli_path %s is the app executable, not the CLI; using %s", p, bundled
+                )
+                return str(bundled)
+            return ""
+        return str(p)
     if found := shutil.which("buzz"):
         return found
     fallback = Path.home() / "bin" / "buzz"
@@ -502,6 +528,21 @@ def _p_tagged(event: dict, pubkey: str) -> bool:
         isinstance(tag, (list, tuple)) and len(tag) > 1 and tag[0] == "p" and str(tag[1]).lower() == pubkey for tag in tags)
 
 
+def _p_tag_pubkeys(event: dict) -> list[str]:
+    """Every ``p`` tag pubkey of *event* in tag order (lowercased, de-duplicated) — the explicit
+    addresses a message carries, in the order the sender wrote them."""
+    tags = event.get("tags")
+    if not isinstance(tags, list):
+        return []
+    pks: list[str] = []
+    for tag in tags:
+        if isinstance(tag, (list, tuple)) and len(tag) > 1 and str(tag[0]) == "p":
+            if pk := str(tag[1] or "").strip().lower():
+                if pk not in pks:
+                    pks.append(pk)
+    return pks
+
+
 # Cap stored parent content snippets (gateway reply injection also clips).
 _EVENT_META_CONTENT_CAP = 500
 _MEDIA_KIND_PRIORITY = (("image", MessageType.PHOTO), ("audio", MessageType.AUDIO), ("video", MessageType.VIDEO))
@@ -537,6 +578,12 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
         # Channel messages must @mention the agent unless disabled; DMs always dispatch.
         _rm_cfg = _setting_or("BUZZ_REQUIRE_MENTION", extra, "require_mention", True)
         self.require_mention = str(_rm_cfg).strip().lower() not in ("false", "0", "no", "off")
+        # Inside a thread this identity OWNS (the active addressee named by the thread's latest
+        # explicit address), un-mentioned follow-ups count as addressed without a fresh @mention
+        # (Slack's thread_require_mention=False default). Bot authors are exempt from ownership
+        # follow, so two agents sharing a thread cannot answer each other forever.
+        _trm_cfg = _setting_or("BUZZ_THREAD_REQUIRE_MENTION", extra, "thread_require_mention", False)
+        self.thread_require_mention = str(_trm_cfg).strip().lower() not in ("false", "0", "no", "off")
         self._reply_to_mode: str = _reply_to_mode(config, extra)
         # Inbound transport: "auto" (WebSocket with poll fallback), "websocket" (required), "poll".
         _transport_raw = _scoped_platform_setting("BUZZ_TRANSPORT", extra, "transport")
@@ -553,6 +600,11 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
         self._poll_task: Optional[asyncio.Task] = None
         self._ws_task: Optional[asyncio.Task] = None
         self._ws_ready: Optional[asyncio.Event] = None
+        # Live WebSocket for outbound ephemeral events (presence/typing); None in poll mode.
+        self._ws_ref = None
+        # (chat_id, thread_root or "") -> monotonic time of last typing publish. Per-thread keying so
+        # two concurrent threads in one channel don't starve each other's pulses through the throttle.
+        self._typing_last: dict[tuple, float] = {}
         self._membership_since = self._poll_count = 0
         # Channels the relay permanently rejected ("restricted"); persists across reconnects so we never re-subscribe.
         # channel_id -> { "chat_type", "last_ts", "seen": OrderedDict[event_id, None], "event_meta":
@@ -573,9 +625,22 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
         self._channel_meta: dict[str, dict] = {}
         self._user_names: dict[str, str] = {}
         self._member_cache: dict[str, tuple[float, list[str]]] = {}  # (monotonic, pubkeys)
+        self._member_role_cache: dict[str, tuple[float, dict[str, str]]] = {}  # (monotonic, pubkey -> role)
+        # channel_id -> (monotonic, the one other member, or "" when membership does not make it a DM) (#68871).
+        self._membership_dm_cache: dict[str, tuple[float, str]] = {}
+        self._listed_dms: set[str] = set()  # ids ``dms list`` has reported: DMs by the relay's own word
         self._profile_name_cache: dict[str, tuple[float, str]] = {}
         # inbound event_id -> thread root (None when top-level), so send() joins the user's thread instead of nesting.
         self._thread_roots: OrderedDict[str, Optional[str]] = OrderedDict()
+        # Per-thread ACTIVE ADDRESSEE (owner), LRU-bounded and persisted with the cursors: thread root
+        # (or the event id of a top-level message that can root a thread) -> pubkey of the agent the
+        # thread's latest explicit address named (hex; this identity's own pubkey when it owns the
+        # thread). While X owns a thread, un-mentioned follow-ups there dispatch ONLY to X — an
+        # explicit address of another member hands the thread over. This replaces the old "any thread
+        # we ever posted into hears everything" follow, which made every previously-active agent answer
+        # messages meant for someone else (multi-agent cross-talk). Every adapter instance derives the
+        # same owner from the same event stream, so the local maps stay in agreement.
+        self._thread_owners: OrderedDict[str, str] = OrderedDict()
 
     @property
     def name(self) -> str:
@@ -699,12 +764,15 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
             self.relay_url, self._display_name or self._self_npub[:16], len(self._channel_state),
             transport_used, "" if transport_used == "websocket" else f", poll interval {self.poll_interval:.1f}s",
         )
+        if transport_used != "websocket":
+            logger.debug("Buzz: poll transport — live presence (kind:20001) needs a WebSocket; skipping")
         self._wire_plugin_handlers(None)
         return True
 
     async def disconnect(self) -> None:
         """Stop the inbound transport and drop runtime state."""
         self._mark_disconnected()
+        await self._publish_offline()  # best-effort on a live socket; TTL expiry covers crashes
         with contextlib.suppress(Exception):
             self._release_platform_lock()
         await cancel_task(self._ws_task)
@@ -712,6 +780,7 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
         await cancel_task(self._poll_task)
         self._poll_task = None
         self._channel_state = {}
+        self._membership_dm_cache = {}
         self._poll_count = 0
 
     # ── Sending ───────────────────────────────────────────────────────────
@@ -738,6 +807,37 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
             cache[str(chat_id)] = (time.monotonic(), list(candidates))
         return candidates
 
+    async def _channel_member_roles(self, chat_id: str) -> Optional[dict[str, str]]:
+        """Pubkey -> channel role from ``channels members``; ``None`` when the read failed."""
+        if (cached := _ttl_get(self._member_role_cache, str(chat_id), _MEMBER_CACHE_TTL)) is not None:
+            return dict(cached)
+        code, out, _err = await self._run_cli(["channels", "members", "--channel", str(chat_id)])
+        if code != 0:
+            return None
+        try:
+            rows = json.loads(out or "[]")
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(rows, list):
+            return None
+        roles: dict[str, str] = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            if pk := _normalize_user_ref(str(row.get("pubkey") or "")):
+                roles[pk] = str(row.get("role") or "").strip().lower()
+        self._member_role_cache[str(chat_id)] = (time.monotonic(), dict(roles))
+        return roles
+
+    async def _author_is_bot(self, chat_id: str, pubkey: str) -> bool:
+        """True when *pubkey* holds the channel ``bot`` role; an author the member list does not name
+        (after one fresh read, since they may have just joined) counts as bot (fail closed)."""
+        roles = await self._channel_member_roles(chat_id)
+        if roles is not None and pubkey not in roles:
+            self._member_role_cache.pop(str(chat_id), None)
+            roles = await self._channel_member_roles(chat_id)
+        return roles is None or roles.get(pubkey, "bot") == "bot"
+
     async def _profile_display_name(self, pubkey: str) -> str:
         """Display name via ``users get --pubkey`` (bare ``users get`` may return only our own profile), TTL-cached."""
         cache = self._profile_name_cache
@@ -756,7 +856,9 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
     async def _mention_pubkeys_for(self, chat_id: str, content: str) -> list[str]:
         """Resolve ``@Name`` tokens to member pubkeys so genuine mentions notify while @-prose stays text.
         Word-bounded ("email@Fizz", "@@Fizz", "@FizzBuzz" don't wake Fizz; "@Riley!!" does); longer names
-        match first and consume their span; ambiguous names tag nobody."""
+        match first and consume their span; ambiguous names tag nobody. Returned in the order the
+        mentions appear in *content*: the CLI writes ``--mention`` flags as p-tags in the order given,
+        and the last p-tag names the thread's next owner."""
         if "@" not in content:
             return []
         by_name: dict[str, list[str]] = {}
@@ -773,18 +875,18 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
             if pk not in pks:
                 pks.append(pk)
             display.setdefault(key, name)
-        found: list[str] = []
+        found: list[tuple[int, str]] = []
         text = content
         for key in sorted(by_name, key=len, reverse=True):
             pattern = re.compile(r"(?<![\w@])@" + re.escape(display[key]) + r"(?!\w)", re.IGNORECASE)
-            if pattern.search(text):
+            if (match := pattern.search(text)):
                 pks = by_name[key]
-                if len(pks) == 1 and pks[0] not in found:
-                    found.append(pks[0])
+                if len(pks) == 1:
+                    found.append((match.start(), pks[0]))
                 # Consume the span either way so a shorter prefix name can't double-match
-                # and an ambiguous name stays presentation-only.
-                text = pattern.sub("\x00", text)
-        return found
+                # and an ambiguous name stays presentation-only (same length: positions stay valid).
+                text = pattern.sub(lambda m: "\x00" * len(m.group()), text)
+        return [pk for _, pk in sorted(found)]
 
     async def _run_message_send(self, args: list[str], content: str, mention_pubkeys: Optional[list[str]] = None):
         """Send with bounded recovery (each rung once): explicit ``--mention``s; on "not channel members" retry
@@ -823,21 +925,39 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
         if not content:
             return SendResult(success=False, error="Empty message")
         # Anchor: metadata.thread_id, then metadata.reply_to_message_id (stream/progress sends), then reply_to.
+        # DMs post flat regardless of anchor (linear 1:1 conversation); _reply_args derives the classification.
         meta = metadata or {}
         args = ["messages", "send", "--channel", str(chat_id), "--content", "-"]
-        args += self._reply_args(meta.get("thread_id") or meta.get("reply_to_message_id") or reply_to)
+        args += self._reply_args(meta.get("thread_id") or meta.get("reply_to_message_id") or reply_to, chat_id)
         mention_pubkeys = await self._mention_pubkeys_for(chat_id, content)
         code, out, err = await self._run_message_send(args, content, mention_pubkeys)
         result = self._send_result(chat_id, code, out, err)
         if result.success:
             # Record event_meta so a thread reply to this send matches even if the echo never arrives.
             self._remember_event_meta(str(chat_id), result.message_id, self._self_pubkey, content)
+            # Publishing an explicit @mention makes that member the thread's active addressee: later
+            # un-mentioned follow-ups belong to them, not to us and not to any earlier owner.
+            # DMs are linear 1:1 chats — ownership is never consulted there, so don't write dead entries.
+            if mention_pubkeys and (self._channel_state.get(str(chat_id)) or {}).get("chat_type") != "dm":
+                anchor = meta.get("thread_id") or meta.get("reply_to_message_id") or reply_to
+                thread_key = self._resolve_reply_anchor(anchor) or str(result.message_id or "")
+                self._note_thread_owner(str(thread_key), str(mention_pubkeys[-1]).lower())
         return result
 
-    def _reply_args(self, anchor: Optional[str]) -> list[str]:
-        """``--reply-to`` CLI args for *anchor*, honoring ``reply_to_mode``."""
+    def _reply_args(self, anchor: Optional[str], chat_id: Optional[str] = None) -> list[str]:
+        """``--reply-to`` CLI args for *anchor*, honoring ``reply_to_mode``.
+
+        DMs are linear 1:1 conversations: a positive ``chat_type == "dm"`` classification
+        posts flat at the channel top level so each answer does not nest its own sub-thread
+        under the user's message. Unseeded or unknown chats fail closed to the anchored
+        behavior; ``reply_in_thread: false`` still forces flat everywhere (orthogonal gate).
+        """
+        if chat_id is not None and (self._channel_state.get(str(chat_id)) or {}).get("chat_type") == "dm":
+            return []
         reply_target = self._resolve_reply_anchor(anchor)
-        return ["--reply-to", str(reply_target)] if reply_target and self._reply_to_mode != "off" else []
+        if not reply_target or self._reply_to_mode == "off":
+            return []
+        return ["--reply-to", str(reply_target)]
 
     def _send_result(self, chat_id: str, code: int, out: str, err: str, *, redact_path: Optional[Path] = None) -> SendResult:
         """``messages send`` result -> SendResult; marks the verified id seen (echo suppression belt-and-braces)."""
@@ -854,7 +974,41 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
         return SendResult(success=True, message_id=event_id)
 
     async def send_typing(self, chat_id: str, metadata=None) -> None:
-        """Buzz has no typing indicator API — no-op."""
+        """Kind:20002 typing indicator over the live WebSocket; poll mode has none (ephemeral kinds).
+
+        When the turn runs inside a thread the gateway passes its metadata (``{"thread_id": <root>}``);
+        the pulse then carries an ``e`` reply ref so the desktop client shows it in that thread's panel
+        instead of at channel level. The scope mirrors the reply delivery routing (``_reply_args``):
+        positively-classified DMs and ``reply_to_mode=off`` post flat, so their pulses stay
+        channel-scoped even when a thread root is present. Turns without a ``thread_id`` keep the
+        channel-scoped shape. The throttle is keyed per (chat, thread) so concurrent threads don't
+        starve each other; aged-out keys are evicted so the map stays bounded.
+        """
+        websocket = self._ws_ref
+        if websocket is None or not self._private_key or not chat_id:
+            return
+        thread_root = metadata.get("thread_id") if isinstance(metadata, dict) else None
+        # Same flat-vs-thread policy as _reply_args: the pulse may only hide in a thread when the
+        # reply itself would be anchored with --reply-to. A preserved inbound thread_id survives
+        # reply_to_mode=off (that mode only stops synthesizing roots), so gate on delivery here too.
+        if thread_root and (self._reply_to_mode == "off"
+                            or (self._channel_state.get(str(chat_id)) or {}).get("chat_type") == "dm"):
+            thread_root = None
+        now = time.monotonic()
+        # Evict keys older than the throttle window: they can no longer suppress anything, and every
+        # answered top-level message synthesizes a fresh thread root, so the map would grow without bound.
+        for stale in [key for key, ts in self._typing_last.items() if now - ts >= _TYPING_THROTTLE_SECS]:
+            del self._typing_last[stale]
+        throttle_key = (str(chat_id), str(thread_root) if thread_root else "")
+        last = self._typing_last.get(throttle_key)
+        if last is not None and now - last < _TYPING_THROTTLE_SECS:
+            return
+        self._typing_last[throttle_key] = now
+        try:
+            event = _presence.typing_event(self._private_key, chat_id, thread_root=thread_root)
+            await websocket.send(json.dumps(["EVENT", event], separators=(",", ":")))
+        except Exception:  # best-effort indicator: a dropped socket or signing error must never fail the turn
+            logger.debug("Buzz: typing indicator failed for %s", str(chat_id)[:12], exc_info=True)
 
     async def send_reaction(self, chat_id: str, message_id: str, emoji: str) -> bool:
         """Best-effort reaction via buzz-cli; failures are logged, never raised."""
@@ -924,7 +1078,7 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
             # Never leak host filesystem paths into chat-visible errors.
             return SendResult(success=False, error="Media file not found")
         args = ["messages", "send", "--channel", str(chat_id), "--file", str(local), "--content", "-"]
-        args += self._reply_args((metadata or {}).get("thread_id") or reply_to)
+        args += self._reply_args((metadata or {}).get("thread_id") or reply_to, chat_id)
         code, out, err = await self._run_message_send(args, caption or "")
         return self._send_result(chat_id, code, out, err, redact_path=local)
 
@@ -1117,6 +1271,8 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
                 ) as websocket:
                     await self._authenticate_websocket(websocket)
                     subscriptions = await self._subscribe_websocket(websocket)
+                    # Assign before the ready event so connect() never publishes on an unset ref.
+                    self._ws_ref = websocket
                     if self._ws_ready is not None:
                         self._ws_ready.set()
                     if reconnecting:
@@ -1129,6 +1285,7 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
                     tasks = {
                         asyncio.create_task(self._ws_read_loop(websocket, subscriptions)),
                         asyncio.create_task(self._ws_discovery_loop(websocket, subscriptions)),
+                        asyncio.create_task(self._presence_heartbeat(websocket)),
                     }
                     try:
                         done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
@@ -1138,6 +1295,8 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
                         for task in tasks:
                             task.cancel()
                         await asyncio.gather(*tasks, return_exceptions=True)
+                        if self._ws_ref is websocket:
+                            self._ws_ref = None
             except asyncio.CancelledError:
                 raise
             except Exception as e:
@@ -1212,6 +1371,40 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
         elif message[0] == "NOTICE":
             logger.warning("Buzz: relay notice: %s", message[-1])
 
+    # ── Presence ─────────────────────────────────────────
+
+    async def _publish_presence(self, websocket, status: str) -> None:
+        """Send one signed kind:20001 over the live socket (ephemeral — WebSocket only)."""
+        event = _presence.presence_event(self._private_key, status)
+        await websocket.send(json.dumps(["EVENT", event], separators=(",", ":")))
+
+    async def _presence_heartbeat(self, websocket) -> None:
+        """Publish ``online`` now and every 60 s while the socket lives (relay TTL is 3× that)."""
+        from websockets.exceptions import ConnectionClosed
+
+        while True:
+            try:
+                await self._publish_presence(websocket, "online")
+            except (asyncio.CancelledError, ConnectionClosed):
+                raise  # dead socket: let the outer loop tear down and reconnect
+            except Exception:
+                # Presence is best-effort. Returning here would end the connection's task set
+                # (FIRST_COMPLETED) and drop a healthy inbound socket over a missed heartbeat.
+                logger.warning("Buzz: presence heartbeat failed; retrying next interval", exc_info=True)
+            await asyncio.sleep(_PRESENCE_HEARTBEAT_SECS)
+
+    async def _publish_offline(self) -> None:
+        """Best-effort ``offline`` on a live socket before teardown; TTL expiry covers crashes."""
+        websocket = self._ws_ref
+        if websocket is None or not self._private_key:
+            return
+
+        try:
+            await asyncio.wait_for(self._publish_presence(websocket, "offline"), timeout=3)
+            logger.debug("Buzz: presence offline published")
+        except Exception:
+            logger.debug("Buzz: offline publish skipped (socket gone?)", exc_info=True)
+
     # ── Inbound polling ───────────────────────────────────────────────────
 
     async def _poll_loop(self) -> None:
@@ -1259,7 +1452,8 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
             # "now" so a transiently unreadable channel never replays its history later.
             state["last_ts"] = int(time.time())
             return
-        for event in _parse_json_list(out):
+        events = _parse_json_list(out)
+        for event in events:
             if event_id := event.get("id"):
                 state["seen"][str(event_id)] = None
             state["last_ts"] = max(state["last_ts"], int(event.get("created_at") or 0))
@@ -1267,12 +1461,35 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
             # See #75826.
             self._remember_event(state, event)
             self._maybe_latch_dm(channel_id, state, event)
+        # Restart re-seed: re-learn per-thread ownership from history (chronological, so the thread's
+        # LATEST explicit address wins — same rule as live gating). History is never dispatched, but a
+        # thread's active addressee must survive a restart like the cursors do.
+        if state["chat_type"] != "dm":
+            for event in sorted(events, key=lambda e: int(e.get("created_at") or 0)):
+                await self._seed_thread_ownership(channel_id, event)
         self._trim_seen(state)
+
+    async def _seed_thread_ownership(self, channel_id: str, event: dict) -> None:
+        """Apply the live ownership rules to one seeded history event (startup re-seed only)."""
+        # Same allow-list guard as the live path (which checks BEFORE recording ownership): a
+        # filtered-out author's historical message can never hand a thread over. Own echoes are
+        # exempt — the live self-echo branch also runs before the allow-list check.
+        author = str(event.get("pubkey") or "").lower()
+        if self._allowed_pubkeys and author != self._self_pubkey and author not in self._allowed_pubkeys:
+            return
+        thread_id = self._extract_thread_root(event)
+        key = str(thread_id) if thread_id else str(event.get("id") or "")
+        if not key:
+            return
+        ordered = await self._addressed_order(channel_id, event)
+        if ordered:
+            self._note_thread_owner(key, ordered[-1])
 
     async def _discover_dms(self, *, seed: bool) -> None:
         """Watch DMs: startup ones are seeded, mid-run ones dispatch from their start. ``dms list`` is best-effort
-        (some relays return ``[]``); the fallback shape is a ``channels list`` entry named "DM" with empty
-        description. Named rooms and missing metadata fail closed as groups.
+        (some relays return ``[]``); the fallback shapes are a ``channels list`` entry named "DM" with empty
+        description, then a membership check (self + one non-bot member is a 1:1 by construction, however the
+        conversation is named). Anything else fails closed as a group.
 
         ``dms list`` is only a best-effort source: on some hosted relays it returns ``[]`` even when DM
         conversations exist (#68871).
@@ -1280,6 +1497,7 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
         code, out, _err = await self._run_cli(["dms", "list"])
         for dm in _parse_json_list(out) if code == 0 else []:
             dm_id = str(dm.get("dm_id") or "")
+            self._listed_dms.add(dm_id)
             if dm_id and dm_id not in self._channel_state and dm_id not in self._restricted_channels:
                 await self._adopt_conversation(dm_id, seed)
                 self._channel_names.setdefault(dm_id, "DM")
@@ -1293,6 +1511,12 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
             self._channel_names.setdefault(ch_id, str(ch.get("name") or ch_id))
             if ch_id in self._restricted_channels:
                 continue
+            if self._known_not_dm(ch_id) and (self._channel_state.get(ch_id) or {}).get("chat_type") == "dm":
+                # A real channel that had only two members when it was first seen was latched (and
+                # persisted) as a DM; the relay's own type outranks that guess.
+                self._channel_state[ch_id]["chat_type"] = "group"
+                logger.info("Buzz: conversation %s is a %s channel, not a DM; treating it as a group",
+                            ch_id, ch.get("channel_type"))
             if self._may_reclassify_as_dm(ch_id):
                 # DM-shaped entries promote to DM — including ones already watched.
                 # See #77987, #87899, #99431.
@@ -1308,6 +1532,13 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
                 # always seeded from its newest events — only messages sent after adoption dispatch.
                 await self._seed_channel(ch_id, chat_type="group")
                 logger.info("Buzz: adopted newly joined channel %s (%s)", ch_id, self._channel_names.get(ch_id, ch_id))
+        # Membership fallback: channels still failing closed as "group" get one DM check — a 1:1 the user
+        # renamed misses the name=="DM" fast path above and would otherwise stay "group" forever. DMs that
+        # rest only on such a check are checked again, since anyone may have joined.
+        # Snapshot: the websocket read loop can drop a rejected channel while a membership query awaits.
+        for channel_id, state in list(self._channel_state.items()):
+            if self._channel_state.get(channel_id) is state:
+                await self._maybe_classify_by_membership(channel_id, state)
 
     async def _adopt_conversation(self, channel_id: str, seed: bool) -> None:
         """Start watching a DM conversation: seed at startup, else restore or start fresh."""
@@ -1458,30 +1689,62 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
             return
         # Cache before any early return so self-echo and concurrent-author traffic can still be reply parents.
         self._remember_event(state, event)
+        # NIP-10 root scopes the session; record it before the self-echo return too, so a restart
+        # re-learns the threads this identity joined from the seeded channel history.
+        thread_id = self._extract_thread_root(event)
+        self._record_thread_root(event_id, event)
         # See #75826.
         if pubkey == self._self_pubkey:
+            # Our own echo: an explicit address we published (p-tags) makes that member the thread's
+            # active addressee for later un-mentioned follow-ups (send() records it too, belt-and-braces).
+            if thread_id and (others := [pk for pk in _p_tag_pubkeys(event) if pk != self._self_pubkey]):
+                self._note_thread_owner(str(thread_id), others[-1])
             return
         # Reclassify a leaked DM before gating so its first un-mentioned message both latches and dispatches.
         self._maybe_latch_dm(channel_id, state, event)
+        self._end_membership_dm_on_third_author(channel_id, state, pubkey)
         is_dm = state["chat_type"] == "dm"
         reply_parent_id = _event_reply_parent_id(event)
         reply_meta = self._lookup_event_meta(state, reply_parent_id) if reply_parent_id else None
         reply_to_is_own = bool(reply_meta is not None and reply_meta[0] == self._self_pubkey)
-        # Channels dispatch only when addressed (@mention or p-tag) or replying to us (Signal/WhatsApp parity),
-        # unless require_mention is off. DMs always dispatch.
-        if not is_dm and self.require_mention and not self._is_addressed(event) and not reply_to_is_own:
-            return
-        # Adapter-level allow-list (gateway also applies it centrally); empty = no filter.
+        addressed_self = self._is_addressed(event) or reply_to_is_own
+        # Adapter-level allow-list (gateway also applies it centrally); empty = no filter. Checked BEFORE
+        # ownership recording so a filtered-out author can never hand a thread over.
         if self._allowed_pubkeys and pubkey not in self._allowed_pubkeys:
             if pubkey in self._reaction_only_pubkeys and _p_tagged(event, self._self_pubkey) and self._is_mentioned(content):
                 await self.send_reaction(channel_id, event_id, "👀")
             logger.debug("Buzz: ignoring message from unauthorized pubkey %s…", pubkey[:8])
             return
+        # ── Per-thread ACTIVE ADDRESSEE (owner) ──
+        # Key: the thread root for in-thread events, else the event id (a top-level message becomes the
+        # root when someone replies to it). Every identity derives the same owner from the same event
+        # stream, so the local maps stay in agreement without any cross-agent coordination.
+        owns_thread = False
+        if not is_dm:
+            thread_key = str(thread_id) if thread_id else event_id
+            # Ownership comes ONLY from stream-derived address resolution: every instance derives the
+            # same owner from the same event. reply_to_is_own is instance-local (only the authoring
+            # instance can see it), so it stays dispatch-only and never feeds the map — recording it
+            # would desync the maps whenever an agent replies to a NON-owner's message, and both
+            # agents would then hear the next un-mentioned follow-up (review round 1, Major 2).
+            ordered = await self._addressed_order(channel_id, event)
+            if ordered:
+                # The most recently addressed member owns later un-mentioned follow-ups (handoff).
+                self._note_thread_owner(thread_key, ordered[-1])
+            # A thread this identity OWNS behaves like an ongoing conversation: plain follow-ups count as
+            # addressed. Bot authors still need an explicit address (loop guard), and
+            # thread_require_mention=True disables ownership follow (a fresh mention is always required).
+            owns_thread = bool(
+                thread_id and not self.thread_require_mention
+                and self._thread_owners.get(thread_key) == self._self_pubkey
+                and not await self._author_is_bot(channel_id, pubkey)
+            )
+        # Channels dispatch only when addressed (@mention or p-tag), replying to us (Signal/WhatsApp parity),
+        # or continuing a thread we own, unless require_mention is off. DMs always dispatch.
+        if not is_dm and self.require_mention and not addressed_self and not owns_thread:
+            return
         # Strip a leading @mention (DMs often open with one too) so "@Chip /whoami" is recognized as a command.
         dispatch_text = self._strip_mention(content)
-        # NIP-10 root scopes the session; remember it so our reply joins the SAME thread instead of nesting.
-        thread_id = self._extract_thread_root(event)
-        self._record_thread_root(event_id, event)
         # Attachment fetch spends credentials: only the gateway's explicit ``True`` permits it (else fail closed).
         # The message still dispatches so GatewayRunner can apply denial/pairing.
         chat_type = "dm" if is_dm else "group"
@@ -1516,9 +1779,15 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
     def _may_reclassify_as_dm(self, channel_id: str) -> bool:
         """True when metadata does not rule out a DM (name "DM", empty description); missing metadata fails closed."""
         meta = self._channel_meta.get(channel_id)
-        if meta is None:
+        if meta is None or self._known_not_dm(channel_id):
             return False
         return str(meta.get("name") or "").strip() == "DM" and not str(meta.get("description") or "").strip()
+
+    def _known_not_dm(self, channel_id: str) -> bool:
+        """True when ``channels list`` reports a ``channel_type`` other than ``dm`` (the relay's own
+        classification: ``stream``, ``forum``, ``workflow``...). Absent on older CLIs, which settles nothing."""
+        channel_type = str((self._channel_meta.get(channel_id) or {}).get("channel_type") or "").strip().lower()
+        return bool(channel_type) and channel_type != "dm"
 
     def _p_tagged_to_self(self, event: dict) -> bool:
         """True when the signed event addresses this identity by pubkey."""
@@ -1542,6 +1811,73 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
         self._channel_names.setdefault(channel_id, "DM")
         logger.info("Buzz: conversation %s reclassified as DM (message p-tagged to self)", channel_id)
 
+    def _dm_is_a_guess(self, channel_id: str) -> bool:
+        """True when nothing but membership can have made this listed channel a "dm": the relay gives it no
+        ``channel_type``, ``dms list`` never named it, and it is not DM-shaped. Derived rather than stored,
+        so a guess restored from the cursor file is recognised too."""
+        meta = self._channel_meta.get(channel_id)
+        return (meta is not None and not str(meta.get("channel_type") or "").strip()
+                and channel_id not in self._listed_dms and not self._may_reclassify_as_dm(channel_id))
+
+    async def _maybe_classify_by_membership(self, channel_id: str, state: dict) -> None:
+        """Membership fallback for renamed 1:1 conversations (#68871).
+
+        The name=="DM" fast path and the p-tag latch both miss a 1:1 the user renamed, and it then fails
+        closed as "group" forever: per-message session forking plus mention gating in what is functionally
+        a DM. A channel whose membership is exactly {self, one other} with the other not holding the bot
+        role is a 1:1, however the conversation is named — promote it to "dm". Any other shape (more
+        members, self absent, the other a bot, malformed rows) stays "group" (fail closed), and that
+        outcome, a failed query included, is cached for the adapter's lifetime.
+
+        A "dm" resting only on this guess is read again every ``_MEMBERSHIP_DM_RECHECK_SECS`` and goes
+        back to "group" unless it is still {self, the same non-bot}. A failed or empty read settles
+        nothing: the "dm" and its known peer stay, and the next sweep reads again.
+        """
+        was_dm = state["chat_type"] == "dm"
+        if self._known_not_dm(channel_id) or (was_dm and not self._dm_is_a_guess(channel_id)):
+            return
+        peer = ""
+        if (cached := self._membership_dm_cache.get(channel_id)) is not None:
+            checked_at, peer = cached
+            expires = was_dm or bool(peer)
+            if not expires or time.monotonic() - checked_at < _MEMBERSHIP_DM_RECHECK_SECS:
+                if peer and not was_dm:
+                    self._promote_to_dm(channel_id, state)
+                return
+        roles = await self._channel_member_roles(channel_id) or {}
+        if was_dm and state["chat_type"] != "dm":
+            return  # a third author ended it while the query ran
+        if was_dm and not roles:
+            return
+        others = [pk for pk in roles if pk != self._self_pubkey]
+        solo = len(roles) == 2 and len(others) == 1 and roles[others[0]] != "bot"
+        if was_dm and (not solo or (peer and others[0] != peer)):
+            self._demote_membership_dm(channel_id, state, "its members are no longer this agent and the same person")
+            return
+        self._membership_dm_cache[channel_id] = (time.monotonic(), others[0] if solo else "")
+        if solo and not was_dm:
+            self._promote_to_dm(channel_id, state)
+
+    def _end_membership_dm_on_third_author(self, channel_id: str, state: dict, author: str) -> None:
+        """Someone other than the known peer wrote in a guessed DM: it is a group, before this dispatches."""
+        _checked_at, peer = self._membership_dm_cache.get(channel_id, (0.0, ""))
+        if state["chat_type"] == "dm" and peer and author != peer and self._dm_is_a_guess(channel_id):
+            self._demote_membership_dm(channel_id, state, "someone else wrote in it")
+
+    def _demote_membership_dm(self, channel_id: str, state: dict, why: str) -> None:
+        """Back to "group" for this adapter's lifetime, with the outdated member lists dropped."""
+        state["chat_type"] = "group"
+        self._membership_dm_cache[channel_id] = (time.monotonic(), "")
+        self._member_role_cache.pop(channel_id, None)
+        self._member_cache.pop(channel_id, None)
+        logger.info("Buzz: conversation %s is no longer treated as a DM: %s", channel_id, why)
+
+    def _promote_to_dm(self, channel_id: str, state: dict) -> None:
+        """Turn a group conversation into a "dm" (the cursor persists chat_type)."""
+        state["chat_type"] = "dm"
+        self._channel_names.setdefault(channel_id, "DM")
+        logger.info("Buzz: conversation %s reclassified as DM (membership is self + one non-bot member)", channel_id)
+
     def _is_mentioned(self, content: str) -> bool:
         """True when text explicitly addresses this agent (npub, hex, or @name)."""
         lowered = content.lower()
@@ -1558,6 +1894,96 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
         """True when a group event carries an explicit text or p-tag address."""
         content = event.get("content")
         return isinstance(content, str) and (self._is_mentioned(content) or self._p_tagged_to_self(event))
+
+    def _note_thread_owner(self, thread_key: str, owner_pubkey: str) -> None:
+        """Record *owner_pubkey* as the thread's active addressee for *thread_key* (bounded LRU;
+        persisted with the cursors so a restart doesn't lose ownership)."""
+        if not thread_key or not owner_pubkey:
+            return
+        owners = self._thread_owners
+        owners[thread_key] = owner_pubkey
+        owners.move_to_end(thread_key)
+        while len(owners) > _THREAD_OWNERS_CAP:
+            owners.popitem(last=False)
+
+    async def _addressed_order(self, channel_id: str, event: dict) -> list[str]:
+        """Pubkeys the event explicitly addresses, in sender order (self included; author excluded).
+
+        p-tag order when present (reliable). Otherwise a purely STREAM-DERIVED text resolution that
+        every identity runs identically over the same event: ``@Name`` mentions (word-bounded,
+        unambiguous — same rules as ``_mention_pubkeys_for``) plus bare npub/hex identity tokens,
+        ordered by content position. NO instance-local signal (``_is_addressed``, reply-to-own) may
+        pick the owner here: if each instance short-circuited on its own identity, a text-only
+        multi-mention message would record a DIFFERENT owner per instance and un-mentioned
+        follow-ups would cross-talk to all of them. The ``[self]`` fallback covers the one address
+        shared resolution cannot see (an ambiguous self-name, presentation-only for everyone else);
+        it fires only when resolution found nobody, so follow-ups still reach exactly one agent.
+        Empty when the message addresses nobody in particular."""
+        author = str(event.get("pubkey") or "").lower()
+        p_tags = [pk for pk in _p_tag_pubkeys(event) if pk != author]
+        if p_tags:
+            return p_tags
+        content = event.get("content")
+        if not isinstance(content, str):
+            return []
+        lowered = content.lower()
+        # Hot path: no mention-shaped token at all -> nobody is addressable, no member lookup.
+        if "@" not in content and not _HEX64_RE.search(lowered) and "npub1" not in lowered:
+            return []
+        members = [
+            pk for pk in await self._channel_member_pubkeys(channel_id)
+            if pk and pk != author and pk != self._self_pubkey
+        ]
+        # Names are only needed to resolve an "@Name"; bare npub/hex tokens match on the pubkey alone.
+        # TTL-cached, so warm channels skip the CLI; a cold one is bounded, since this runs before
+        # the mention gate on every watched channel and each miss is a CLI subprocess.
+        lookups = asyncio.Semaphore(_PROFILE_LOOKUP_CONCURRENCY)
+
+        async def _name(pk: str) -> str:
+            async with lookups:
+                return await self._profile_display_name(pk)
+
+        fetched = await asyncio.gather(*(_name(pk) for pk in members)) if "@" in content else [""] * len(members)
+        names: dict[str, str] = dict(zip(members, fetched))
+        if self._self_pubkey and self._self_pubkey != author:
+            names[self._self_pubkey] = self._display_name
+        by_name: dict[str, list[str]] = {}
+        id_pats: list[tuple[re.Pattern, str]] = []
+        for pk in names:
+            # Bare npub/hex identities are unambiguous without '@' (same rule as _is_mentioned);
+            # they resolve even for members without a display name.
+            if _HEX64_RE.fullmatch(pk):
+                id_pats.append((re.compile(rf"(?<![0-9a-f]){re.escape(pk)}(?![0-9a-f])"), pk))
+                if npub := hex_to_npub(pk):
+                    id_pats.append((re.compile(rf"(?<![a-z0-9]){re.escape(npub.lower())}(?![a-z0-9])"), pk))
+        for pk, name in names.items():
+            if not name:
+                continue
+            by_name.setdefault(name.lower(), []).append(pk)
+        hits: list[tuple[int, str]] = []
+        for key, pks in by_name.items():
+            if len(pks) != 1:
+                continue  # ambiguous name: presentation-only, addresses nobody (same rule as send-side)
+            pk = pks[0]
+            pattern = re.compile(r"(?<![\w@])@" + re.escape(key) + r"(?!\w)", re.IGNORECASE)
+            if (m := pattern.search(lowered)):
+                hits.append((m.start(), pk))
+        for pattern, pk in id_pats:
+            if (m := pattern.search(lowered)):
+                hits.append((m.start(), pk))
+        hits.sort()
+        ordered: list[str] = []
+        for _, pk in hits:
+            if pk not in ordered:
+                ordered.append(pk)
+        if not ordered and self._is_addressed(event):
+            # The one address shared resolution cannot see: a name mention where OUR display name
+            # is unique (an ambiguous name is presentation-only for EVERYONE — the same rule the
+            # send side applies — so recording one here would be an instance-local ownership
+            # signal, exactly the divergence class this function exists to prevent).
+            if len(by_name.get((self._display_name or "").lower(), [])) == 1:
+                return [self._self_pubkey]
+        return ordered
 
     def _strip_mention(self, content: str) -> str:
         """Strip a LEADING @mention of this agent so ``is_command()`` sees "/whoami"; mid-sentence mentions stay."""
@@ -1741,9 +2167,16 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
         elif localized_urls and localized_type not in (message_type, MessageType.TEXT):
             # Mixed sources use document semantics so audio isn't routed to STT.
             message_type = MessageType.DOCUMENT
+        # A top-level channel message we answer births a thread rooted HERE (send() --reply-to).
+        # Key the turn on that thread root so every in-thread follow-up continues THIS session
+        # instead of forking a new one — the mismatch that made approvals unanswerable.
+        session_thread_id = thread_id
+        if (session_thread_id is None and chat_type == "group" and self._reply_to_mode != "off"
+                and not self._may_reclassify_as_dm(chat_id)):
+            session_thread_id = message_id
         source = self.build_source(
             chat_id=chat_id, chat_name=self._channel_names.get(chat_id, chat_id), chat_type=chat_type,
-            user_id=user_id, user_name=user_name, thread_id=thread_id, message_id=message_id,
+            user_id=user_id, user_name=user_name, thread_id=session_thread_id, message_id=message_id,
         )
         event = MessageEvent(
             text=text, message_type=message_type, source=source, raw_message=raw_message, message_id=message_id,

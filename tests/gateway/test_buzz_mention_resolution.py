@@ -167,6 +167,17 @@ class TestMentionTokenMatching:
         assert result == [FIZZ_PUBKEY]
 
     @pytest.mark.asyncio
+    async def test_mentions_come_back_in_the_order_written(self):
+        """The CLI writes --mention flags as p-tags in order and the last p-tag names the thread's
+        next owner, so the longer name matching first must not put it first."""
+        result = await self._resolve(
+            "@Al then @Bartholomew",
+            members=[FIZZ_PUBKEY, BUZZ_PUBKEY],
+            profiles={FIZZ_PUBKEY: "Bartholomew", BUZZ_PUBKEY: "Al"},
+        )
+        assert result == [BUZZ_PUBKEY, FIZZ_PUBKEY]
+
+    @pytest.mark.asyncio
     async def test_duplicate_display_names_tag_nobody(self):
         result = await self._resolve(
             "@Fizz which one of you is real",

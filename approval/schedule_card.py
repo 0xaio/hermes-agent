@@ -49,7 +49,7 @@ def dismiss_optional_cards(session_key: str, request_ids=None, cause: str = DISM
 
 
 def typed_answer_targets(session_key: str, *, target: str | None, resolve_all: bool,
-                         approve: bool = True) -> list[str] | None:
+                         approve: bool = True, among: list[str] | None = None) -> list[str] | None:
     """The request ids a typed ``/approve`` / ``/deny`` (or a bare yes/no) answers, oldest first.
 
     *target* ``jobs`` (job numbers, or the word ``jobs``): only the suggestion and cards listing jobs;
@@ -57,9 +57,10 @@ def typed_answer_targets(session_key: str, *, target: str | None, resolve_all: b
     unambiguous unless a required approval and a suggestion both wait: then an approve answers nothing
     (None), so an answer meant for the suggestion can never authorize the command, and the person is asked
     to name one. A deny (*approve* false) still denies the required approval there: refusing is never
-    unsafe, and a suggestion left open never blocks denying a command."""
+    unsafe, and a suggestion left open never blocks denying a command. *among* limits the choice to those
+    request ids, as if no other card were waiting."""
     with _lock:
-        entries = list(_gateway_queues.get(session_key, []))
+        entries = [e for e in _gateway_queues.get(session_key, []) if among is None or e.data.get("request_id") in among]
     optional = [e for e in entries if is_optional_card(e.data)]
     required = [e for e in entries if not is_optional_card(e.data)]
     if target == "jobs":
